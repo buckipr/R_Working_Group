@@ -1,6 +1,6 @@
 ---
-title: "Advanced Machine Learning Imputation"
-subtitle: "Using missForest and Parallel Processing for Large Healthcare Data"
+title: "Applied Machine Learning in R"
+subtitle: "Algorithms, Workflows, and Worked Examples for Healthcare, Social Sciences, and Genomics"
 author: "Neel Agarwal"
 date: "`r Sys.Date()`"
 output: 
@@ -12,188 +12,540 @@ output:
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
-# Prerequisites: install.packages(c("missForest", "doParallel", "tidyverse", "naniar"))
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center"
+)
+
+# Run this line ONCE in your Console to install all required packages:
+# install.packages(c("tidyverse", "tidymodels", "missForest", "doParallel", "naniar", "ranger", "glmnet", "vip"))
+
 library(tidyverse)
-library(missForest) # The ML Imputation package
-library(doParallel) # For using all CPU cores
-library(naniar)     # For visualizing missingness
+library(tidymodels) # Modern, unified Machine Learning ecosystem in R
+library(missForest) # Random Forest-based ML imputation
+library(doParallel) # Multi-core parallel computing
+library(naniar)     # Visualizing missing data patterns
+library(ranger)     # Fast C++ implementation of Random Forests
+library(glmnet)     # Penalized regression (LASSO / Ridge) for high-dimensional data
+library(vip)        # Variable Importance Plots
+
+# Resolve any function name conflicts in favor of tidymodels
+tidymodels_prefer()
 ```
 
-# 1. The Problem: "Mean Imputation" is Biased
-In healthcare, data is rarely missing at random. 
-* **Example:** Wealthy patients might skip answering "Income" questions.
-* **The Risk:** If you fill those blanks with the *average* income, you are effectively labeling wealthy people as "average," which hides the health disparities you are trying to study.
+# 1. Machine Learning Landscape & R Packages
 
-**The Solution:** `missForest`. This algorithm builds a Random Forest model for *each variable*, using all other variables as predictors to guess the missing value. It preserves complex non-linear relationships.
+Before writing code, it helps to see how the major Machine Learning (ML) tasks map onto real research problems in **healthcare, sociology, psychology, and genetics/DNA analysis**.
 
-# 2. Data Simulation: Ground Truth vs. Dirty Data
-To prove this works, we will simulate a "Perfect" dataset (Ground Truth) and then intentionally punch holes in it (Amputate).
+## The Three Core ML Paradigms
 
-```{r simulate}
+1. **Supervised Learning (Labeled Data):** You have predictors ($X$) and a known outcome ($Y$), and you want to predict $Y$ for new observations.
+   - *Regression* (continuous outcome): Predicting depression scores, household income, or drug dosage response.
+   - *Classification* (categorical outcome): Predicting hospital readmission (Yes/No), burnout risk (High/Low), or tumor type.
+2. **Unsupervised Learning (Unlabeled Data):** You only have predictors ($X$) and no outcome label. The goal is to uncover hidden structure.
+   - *Dimensionality Reduction* (e.g., PCA): Compressing thousands of genes or survey items into 2–3 summary axes.
+   - *Clustering* (e.g., K-Means): Grouping patients, cells, or survey respondents into distinct subtypes.
+3. **ML for Data Preparation (Imputation):** Using ML models to accurately reconstruct missing values before running downstream analyses.
+
+## Algorithms & R Packages Cheat Sheet
+
+| Algorithm | Category | How It Works (Intuition) | Best Used For | Key R Packages |
+| :--- | :--- | :--- | :--- | :--- |
+| **Linear / Logistic Regression** | Supervised | Fits a straight line (or S-curve) relating predictors to an outcome. | Interpretable baselines, clinical risk scores | `stats` (`lm`, `glm`) |
+| **LASSO / Ridge / Elastic Net** | Supervised (Regularized) | Adds a penalty that shrinks weak predictors toward (or to exact) zero. | **DNA/Genomics** & fMRI where variables outnumber samples ($p \gg n$) | `glmnet` |
+| **Decision Trees** | Supervised | Splits data using a flowchart of if/else rules. | Easy-to-explain clinical triage rules | `rpart` |
+| **Random Forest** | Supervised / Imputation | Trains hundreds of trees on random subsets and averages their votes. | **Healthcare, Sociology, Psychology** tabular data with non-linear interactions | `ranger`, `randomForest`, `missForest`, `missRanger` |
+| **Gradient Boosting (XGBoost)** | Supervised | Builds trees sequentially, where each new tree corrects the previous tree's errors. | Top predictive accuracy on large structured datasets | `xgboost`, `lightgbm` |
+| **PCA (Principal Component Analysis)** | Unsupervised | Rotates high-dimensional data to find axes capturing the most variance. | Visualizing **gene expression** or multi-item **psychometric scales** | `stats` (`prcomp`), `recipes` |
+| **K-Means / Hierarchical Clustering** | Unsupervised | Groups observations so points in the same cluster are mathematically similar. | Discovering patient phenotypes, sociological profiles, or cell subtypes | `stats` (`kmeans`, `hclust`), `cluster` |
+
+## Why We Use `tidymodels`
+
+Historically, every R ML package invented its own syntax (`glmnet` wanted matrices, `ranger` wanted data frames, and `predict()` behaved differently in each). **`tidymodels`** acts as a universal translator—like `tidyverse` for ML. You learn **one five-step workflow** and can swap algorithms (e.g., Random Forest $\rightarrow$ Logistic Regression $\rightarrow$ XGBoost) by changing a single line of code:
+
+1. **Split** data into Training and Testing sets (`initial_split()`).
+2. **Preprocess** features safely without data leakage (`recipe()`).
+3. **Specify** the model and engine (`rand_forest()`, `linear_reg()`, etc.).
+4. **Bundle & Fit** using a `workflow()`.
+5. **Evaluate** performance on unseen test data (`yardstick`).
+
+---
+
+# 2. Example 1 (Healthcare & Sociology): ML Imputation with `missForest`
+
+## The Problem: Why "Mean Imputation" is Biased
+
+In healthcare and sociology, data is rarely missing completely at random.
+
+- **Example:** Wealthy patients frequently skip answering "Income" questions on intake surveys.
+- **The Risk:** Filling those blanks with the *average* income labels wealthy patients as "average," artificially shrinking variance and hiding the health disparities you are trying to study.
+
+**The Solution:** `missForest`. This algorithm builds a Random Forest model for *each variable with missing values*, using all other variables as predictors to guess the missing entries iteratively. It preserves complex, non-linear relationships across both numbers and categories.
+
+*(Note: For very large datasets with 50k+ rows, the `missRanger` package uses the C++ `ranger` engine to run the same algorithm much faster. If you need formal statistical p-values and confidence intervals across imputed datasets, look into the `mice` package for Multiple Imputation.)*
+
+## Step 1: Simulate Ground Truth vs. Dirty Data
+
+To prove ML imputation works, we simulate a "Perfect" dataset (Ground Truth) and intentionally punch holes in it (Amputation).
+
+```{r simulate-imputation}
 set.seed(42)
 n <- 2000
 
 # --- 1. Create Ground Truth (The "God View") ---
-# We create complex relationships: Depression depends on Pain and Income.
+# Depression depends on Pain AND Income; Income depends on Education.
 truth_data <- data.frame(
   ID = 1:n,
   Age = rnorm(n, 55, 12),
-  # Education Level (Factor)
-  Education = sample(c("HS", "Bachelor", "Master", "PhD"), n, replace = TRUE, prob = c(0.4, 0.3, 0.2, 0.1)),
-  # Pain Level (1-10)
+  Education = sample(c("HS", "Bachelor", "Master", "PhD"), n,
+                     replace = TRUE, prob = c(0.4, 0.3, 0.2, 0.1)),
   Pain_Score = sample(1:10, n, replace = TRUE),
-  # Income (Correlated with Education)
-  Income = NA # Placeholder
+  Income = NA
 )
 
-# Feature Engineering relationships
+# Feature relationships
 truth_data$Income <- case_when(
   truth_data$Education == "HS" ~ rnorm(n, 30000, 5000),
   truth_data$Education == "Bachelor" ~ rnorm(n, 55000, 10000),
   TRUE ~ rnorm(n, 85000, 15000)
 )
 
-# Depression (Correlated with Pain AND Income - complex interaction)
-truth_data$Depression_Score <- 20 + 
-  (2 * truth_data$Pain_Score) - 
-  (0.0001 * truth_data$Income) + 
+# Complex interaction for Depression Score
+truth_data$Depression_Score <- 20 +
+  (2 * truth_data$Pain_Score) -
+  (0.0001 * truth_data$Income) +
   rnorm(n, 0, 5)
 
 # --- 2. Create "Dirty" Data (Amputation) ---
-# We remove 15% of Income and 20% of Depression scores
-dirty_data <- truth_data %>% 
-  select(-ID) # Remove ID for imputation (it's useless noise)
+# Remove ID before imputation (IDs are meaningless noise for ML)
+dirty_data <- truth_data %>%
+  select(-ID)
 
-# ProdNA artificially introduces missing values (from missForest package)
-dirty_data <- prodNA(dirty_data, noNA = 0.15) 
+# prodNA() randomly removes 15% of values across all columns
+dirty_data <- prodNA(dirty_data, noNA = 0.15)
 
-# Visualize the holes
-gg_miss_var(dirty_data) + labs(title = "Missing Data Pattern")
+# Visualize the missingness
+gg_miss_var(dirty_data) +
+  labs(title = "Missing Data Pattern Across Variables") +
+  theme_minimal()
 ```
 
-# 3. Setting up Parallel Processing
-Random Forest is accurate but **slow**. It builds hundreds of decision trees. If you have 10,000 rows, doing this on one CPU core will take forever.
+## Step 2: Prepare Types & Set Up Parallel Processing
 
-We will "Parallelize" it: split the work across multiple cores of your computer.
+Random Forests are accurate but computationally heavy. **Parallelization** splits the workload across multiple CPU cores.
+
+> **Important R Gotcha:** Tree-based packages like `missForest` expect categorical columns to be **`factor`** types, not plain `character` strings, and prefer a standard `data.frame`.
 
 ```{r parallel-setup}
+# Convert ALL character columns to factors (Best Practice)
+dirty_data <- dirty_data %>%
+  mutate(across(where(is.character), as.factor)) %>%
+  as.data.frame()
+
+glimpse(dirty_data)
+
+# Detect cores safely (always leave at least 1 core free for your OS)
 cores_available <- detectCores()
-# Use the smaller number: either your actual cores OR 4.
-cores_to_use <- min(cores_available - 1, 4) 
+cores_to_use <- max(1, min(cores_available - 1, 4))
 
-cat("Using", cores_to_use, "cores for imputation.\n")
+cat("Using", cores_to_use, "CPU core(s) for parallel imputation.\n")
 
-# 2. Register the cluster with the safe number of cores
 cl <- makeCluster(cores_to_use)
 registerDoParallel(cl)
 ```
 
-# 4. Running missForest
-Now we run the imputation.
-* **`ntree`**: Number of trees per forest (100 is usually enough for testing).
-* **`parallelize`**: We set this to `'variables'` (different variables are imputed on different cores simultaneously) or `'forests'`.
+## Step 3: Run `missForest`
 
-*Note: This might take 10-20 seconds depending on your machine.*
-```{r}
-dirty_data <- dirty_data %>% 
-  mutate(
-    # Convert specific column
-    Education = as.factor(Education),
-    
-    # OR: Convert ALL character columns automatically (Best Practice)
-    across(where(is.character), as.factor)
-  )
+- **`ntree`**: Number of trees per forest (`100` is a solid default for speed and accuracy).
+- **`parallelize`**: `'variables'` runs different variables across different cores simultaneously; `'forests'` splits a single forest across cores.
 
-# Check the types now - Education should say <fct>, not <chr>
-glimpse(dirty_data)
-```
-
-```{r imputation}
-# Start the timer
+```{r run-imputation}
 start_time <- Sys.time()
 
-# --- RUNNING MISSFOREST ---
 imputed_result <- missForest(
-  xmis = dirty_data,       
-  ntree = 100,             
-  parallelize = 'variables', # 'variables' is safer for small column counts
-  verbose = TRUE           
+  xmis = dirty_data,
+  ntree = 100,
+  parallelize = "variables",
+  verbose = TRUE
 )
 
-# Stop the timer
 end_time <- Sys.time()
 print(end_time - start_time)
 
 # Extract the completed dataset
 clean_data_ml <- imputed_result$ximp
 
-# IMPORTANT: Always stop the cluster when done!
+# CRITICAL: Always stop the cluster AND reset to sequential mode when done!
 stopCluster(cl)
+registerDoSEQ()
 ```
 
-# 5. Evaluation: Did it work?
-Since we simulated the data, we can cheat and look at the "Ground Truth." Let's verify accuracy.
+## Step 4: Evaluate — `missForest` vs. Mean Imputation vs. `na.omit()`
 
-### Metric 1: NRMSE (Normalized Root Mean Squared Error)
-`missForest` estimates its own error (OOB), but let's calculate the *real* error against the truth.
+Since we simulated the data, we can benchmark `missForest` directly against **Mean Imputation** using the Ground Truth.
 
-```{r evaluation}
-# Calculate error for Income
-# Filter only rows that were missing in the dirty data
-missing_indices <- is.na(dirty_data$Income)
-
-actual_values <- truth_data$Income[missing_indices]
-imputed_values <- clean_data_ml$Income[missing_indices]
-
-# Calculate MAPE (Mean Absolute Percentage Error)
-mape <- mean(abs((actual_values - imputed_values) / actual_values)) * 100
-
-cat("The ML model imputed Income with an average error of:", round(mape, 2), "%\n")
-```
-
-### Metric 2: Visual Distribution Check
-The gold standard test: **Does the imputed data look like the real data?**
-If we used Mean Imputation, we would see a giant spike (a tower) at the average. `missForest` should look natural.
-
-```{r comparison-plot}
-# Create a plotting dataset
-plot_data <- data.frame(
-  Value = c(truth_data$Income, clean_data_ml$Income),
-  Type = c(rep("Ground Truth", n), rep("Imputed (ML)", n))
+```{r eval-imputation}
+# Create a naive Mean Imputation baseline for comparison
+mean_imputed_income <- ifelse(
+  is.na(dirty_data$Income),
+  mean(dirty_data$Income, na.rm = TRUE),
+  dirty_data$Income
 )
 
-ggplot(plot_data, aes(x = Value, fill = Type)) +
-  geom_density(alpha = 0.4) +
+# Evaluate ONLY on rows that were actually missing
+missing_idx <- is.na(dirty_data$Income)
+actual_vals <- truth_data$Income[missing_idx]
+
+mape_ml   <- mean(abs((actual_vals - clean_data_ml$Income[missing_idx]) / actual_vals)) * 100
+mape_mean <- mean(abs((actual_vals - mean_imputed_income[missing_idx]) / actual_vals)) * 100
+
+cat("Mean Imputation average error (MAPE):", round(mape_mean, 2), "%\n")
+cat("missForest ML average error   (MAPE):", round(mape_ml, 2), "%\n")
+```
+
+### Visual Distribution Check
+
+The gold-standard visual test: **Does the imputed distribution match reality?** Notice the unnatural spike created by Mean Imputation versus the natural overlap of `missForest`.
+
+```{r plot-imputation}
+plot_data <- tibble(
+  Value = c(truth_data$Income, clean_data_ml$Income, mean_imputed_income),
+  Method = factor(
+    rep(c("Ground Truth", "ML Imputation (missForest)", "Mean Imputation"), each = n),
+    levels = c("Ground Truth", "ML Imputation (missForest)", "Mean Imputation")
+  )
+)
+
+ggplot(plot_data, aes(x = Value, color = Method, fill = Method)) +
+  geom_density(alpha = 0.25, linewidth = 0.9) +
   labs(
     title = "Imputation Quality: Distribution Comparison",
-    subtitle = "Notice how the ML Imputation (Blue) overlaps perfectly with the Truth (Red)",
-    x = "Income",
+    subtitle = "Mean Imputation creates an artificial spike; missForest tracks the true distribution",
+    x = "Annual Income ($)",
     y = "Density"
   ) +
-  theme_minimal() +
-  scale_fill_manual(values = c("firebrick", "steelblue"))
+  scale_fill_manual(values = c("firebrick", "steelblue", "goldenrod")) +
+  scale_color_manual(values = c("firebrick", "steelblue", "goldenrod")) +
+  theme_minimal()
 ```
 
-# 6. Why not just use `na.omit`?
-In sociology, deleting rows (Listwise Deletion) reduces your "Statistical Power."
+### Why Not Just Delete Missing Rows (`na.omit()`)?
 
-```{r power-comparison}
-# Count rows
+In sociology and clinical trials, listwise deletion destroys your **statistical power**.
+
+```{r power-loss}
 original_n <- nrow(truth_data)
-complete_case_n <- nrow(na.omit(dirty_data))
-lost_n <- original_n - complete_case_n
+complete_n <- nrow(na.omit(dirty_data))
+lost_n <- original_n - complete_n
 
-cat("If we just deleted rows with missing data, we would lose", lost_n, "patients.\n")
-cat("That is", (lost_n/original_n)*100, "% of our sample size!")
+cat("Listwise deletion drops", lost_n, "out of", original_n, "patients.\n")
+cat("You would lose", round((lost_n / original_n) * 100, 1), "% of your sample size!\n")
 ```
 
-# 7. Summary
-1.  **Complexity:** `missForest` can guess `Income` based on `Education` and `Pain` simultaneously. Simple methods cannot do this.
-2.  **Mixed Types:** It handles categorical data (Factors) and numbers (Numeric) automatically.
-3.  **Cost:** It is computationally expensive. Using `doParallel` and `registerDoParallel` allows you to scale this to real-world datasets (10k+ rows).
+---
 
-***
+# 3. Example 2 (Psychology): Supervised Classification with `tidymodels`
 
-### Challenge
-Can you modify the `prodNA` code in Section 2 to introduce **30%** missingness? Rerun the model. Does the `MAPE` error increase significantly? This tests the "Robustness" of the Machine Learning model.
+Now let's build a complete **Supervised Machine Learning** pipeline from scratch.
+
+**Research Scenario:** A psychology lab surveys 1,200 working adults on sleep, work stress, social support, mindfulness habits, and age. We want a model that predicts **`Burnout_Risk` (`High` vs. `Low`)** on *new, unseen* participants and tells us which factors matter most.
+
+We will also include a pure random `Noise_Var` to verify that our ML model correctly ignores irrelevant variables.
+
+## Step 1: Simulate the Psychology Dataset
+
+```{r simulate-psych}
+set.seed(101)
+n_psych <- 1200
+
+psych_data <- tibble(
+  Sleep_Hours       = pmin(pmax(rnorm(n_psych, mean = 6.8, sd = 1.2), 3), 10),
+  Work_Stress_Scale = runif(n_psych, min = 10, max = 95),
+  Social_Support    = rnorm(n_psych, mean = 30, sd = 8),
+  Mindfulness_Freq  = factor(sample(c("Never", "Weekly", "Daily"), n_psych,
+                                    replace = TRUE, prob = c(0.5, 0.3, 0.2))),
+  Age               = round(rnorm(n_psych, mean = 38, sd = 10)),
+  Noise_Var         = rnorm(n_psych, mean = 0, sd = 1) # Pure random noise
+) %>%
+  mutate(
+    # Underlying risk includes a NON-LINEAR interaction (high stress + poor sleep)
+    log_odds = 0.06 * (Work_Stress_Scale - 55) -
+               0.90 * (Sleep_Hours - 6.8) -
+               0.08 * (Social_Support - 30) -
+               if_else(Mindfulness_Freq == "Daily", 0.7, 0) +
+               if_else(Work_Stress_Scale > 70 & Sleep_Hours < 6, 1.8, 0),
+    prob_high = plogis(log_odds),
+    # Put "High" FIRST so yardstick treats "High" as the positive event of interest
+    Burnout_Risk = factor(if_else(runif(n_psych) < prob_high, "High", "Low"),
+                          levels = c("High", "Low"))
+  ) %>%
+  select(-log_odds, -prob_high)
+
+psych_data %>% count(Burnout_Risk)
+```
+
+## Step 2: Train/Test Split, Recipe, Model & Workflow
+
+> **Golden Rule of ML:** Never evaluate a model on the same data it trained on. That is like giving students the exact exam answers to memorize and calling it "learning." We hold out 20% of participants in a locked vault (`psych_test`).
+
+```{r tidymodels-rf}
+set.seed(2026)
+
+# 1. Stratified 80/20 Split (keeps the High/Low ratio identical in train and test)
+psych_split <- initial_split(psych_data, prop = 0.80, strata = Burnout_Risk)
+psych_train <- training(psych_split)
+psych_test  <- testing(psych_split)
+
+# 2. Preprocessing Recipe (learns transformations ONLY from training data)
+psych_recipe <- recipe(Burnout_Risk ~ ., data = psych_train) %>%
+  step_dummy(all_nominal_predictors()) %>% # Convert factors to numeric 0/1 columns
+  step_zv(all_predictors())                # Drop any zero-variance columns
+
+# 3. Model Specification: Random Forest using the fast 'ranger' engine
+# Want Logistic Regression instead? Just replace this block with:
+#   logistic_reg() %>% set_engine("glm") %>% set_mode("classification")
+rf_spec <- rand_forest(trees = 500, min_n = 10) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("classification")
+
+# 4. Bundle into a Workflow and Fit on Training Data
+rf_workflow <- workflow() %>%
+  add_recipe(psych_recipe) %>%
+  add_model(rf_spec)
+
+rf_fit <- fit(rf_workflow, data = psych_train)
+```
+
+## Step 3: Evaluate on Unseen Test Participants
+
+We check three things:
+1. **Confusion Matrix:** Where are the False Positives vs. False Negatives?
+2. **ROC-AUC:** Overall discrimination ability (`0.50` = coin flip, `1.00` = perfect).
+3. **Variable Importance (`vip`):** Which psychological predictors drove the model's decisions?
+
+```{r eval-psych}
+# Generate both class predictions (.pred_class) and probabilities (.pred_High)
+psych_results <- psych_test %>%
+  select(Burnout_Risk) %>%
+  bind_cols(
+    predict(rf_fit, psych_test),
+    predict(rf_fit, psych_test, type = "prob")
+  )
+
+# Confusion Matrix
+conf_mat(psych_results, truth = Burnout_Risk, estimate = .pred_class)
+
+# Accuracy & ROC-AUC
+bind_rows(
+  accuracy(psych_results, truth = Burnout_Risk, estimate = .pred_class),
+  roc_auc(psych_results, truth = Burnout_Risk, .pred_High)
+)
+```
+
+```{r plot-psych-diagnostics}
+# Plot 1: ROC Curve
+roc_curve(psych_results, truth = Burnout_Risk,.pred_High) %>%
+  autoplot() +
+  labs(title = "Random Forest ROC Curve (Unseen Test Set)")
+
+# Plot 2: Variable Importance (Notice Noise_Var at the bottom!)
+rf_fit %>%
+  extract_fit_parsnip() %>%
+  vip(num_features = 10, aesthetics = list(fill = "steelblue")) +
+  labs(
+    title = "What Drives Burnout Predictions?",
+    subtitle = "Random Forest Variable Importance (Impurity)"
+  ) +
+  theme_minimal()
+```
+
+---
+
+# 4. Example 3 (DNA & Genomics): Feature Selection with LASSO (`glmnet`)
+
+**Research Scenario:** In RNA-seq or genomics studies, you often measure **many genes** across a **small cohort of patients** (the classic "high-dimensional" problem). Standard linear regression (`lm()`) gets overwhelmed by noise and overfits.
+
+**The Solution: LASSO Regression (`glmnet`).** LASSO adds a tuning penalty ($\lambda$) that forces irrelevant gene coefficients down to **exact zero**, automatically performing biomarker discovery.
+
+We will simulate **150 patients** and **60 genes**, where only **4 genes (`Gene_01`–`Gene_04`)** actually influence `Drug_Response` and the other 56 are pure biological noise. We also introduce **k-Fold Cross-Validation** to tune the penalty automatically.
+
+## Step 1: Simulate Gene Expression Data
+
+```{r simulate-genes}
+set.seed(2026)
+n_patients <- 150
+n_genes <- 60
+
+# Generate 60 random gene expression columns
+gene_mat <- matrix(rnorm(n_patients * n_genes), nrow = n_patients, ncol = n_genes)
+colnames(gene_mat) <- sprintf("Gene_%02d", 1:n_genes)
+
+gene_data <- as_tibble(gene_mat) %>%
+  mutate(
+    # ONLY Genes 1 through 4 truly affect Drug_Response!
+    Drug_Response = 10 +
+      (3.5 * Gene_01) -
+      (2.8 * Gene_02) +
+      (2.0 * Gene_03) -
+      (1.5 * Gene_04) +
+      rnorm(n_patients, mean = 0, sd = 1.5)
+  )
+
+dim(gene_data)
+```
+
+## Step 2: Tune LASSO Penalty via 5-Fold Cross-Validation
+
+Because LASSO penalizes coefficient size, **all genes must be standardized to the same scale** (`step_normalize`) first.
+
+```{r tune-lasso}
+set.seed(2026)
+
+# 1. Train/Test Split
+gene_split <- initial_split(gene_data, prop = 0.80)
+gene_train <- training(gene_split)
+gene_test  <- testing(gene_split)
+
+# 2. Create 5-Fold Cross-Validation resamples on the training data
+gene_folds <- vfold_cv(gene_train, v = 5)
+
+# 3. Recipe: Standardize all gene expression predictors (mean = 0, sd = 1)
+gene_recipe <- recipe(Drug_Response ~ ., data = gene_train) %>%
+  step_normalize(all_numeric_predictors())
+
+# 4. Model Spec: mixture = 1 is pure LASSO (mixture = 0 is Ridge)
+#    penalty = tune() tells tidymodels to search for the optimal penalty
+lasso_spec <- linear_reg(penalty = tune(), mixture = 1) %>%
+  set_engine("glmnet")
+
+lasso_wf <- workflow() %>%
+  add_recipe(gene_recipe) %>%
+  add_model(lasso_spec)
+
+# 5. Search across 20 candidate penalty values (on a log10 scale)
+penalty_grid <- grid_regular(penalty(range = c(-2, 0.5)), levels = 20)
+
+lasso_tune <- tune_grid(
+  lasso_wf,
+  resamples = gene_folds,
+  grid = penalty_grid
+)
+
+# Visualize how prediction error (RMSE) changes across penalty strengths
+autoplot(lasso_tune) +
+  labs(title = "LASSO Hyperparameter Tuning (5-Fold Cross-Validation)")
+```
+
+## Step 3: Finalize Model & Inspect Discovered Biomarkers
+
+```{r eval-lasso}
+# Pick the penalty with the lowest cross-validated RMSE
+best_penalty <- select_best(lasso_tune, metric = "rmse")
+print(best_penalty)
+
+# Lock in the best penalty and fit on the entire training set
+final_lasso_wf  <- finalize_workflow(lasso_wf, best_penalty)
+final_lasso_fit <- fit(final_lasso_wf, data = gene_train)
+
+# Inspect which genes survived LASSO (non-zero coefficients)
+selected_genes <- final_lasso_fit %>%
+  extract_fit_parsnip() %>%
+  tidy() %>%
+  filter(estimate != 0, term != "(Intercept)") %>%
+  arrange(desc(abs(estimate)))
+
+print(selected_genes)
+
+# Evaluate predictive accuracy on the unseen test cohort
+gene_preds <- gene_test %>%
+  select(Drug_Response) %>%
+  bind_cols(predict(final_lasso_fit, gene_test))
+
+metrics(gene_preds, truth = Drug_Response, estimate = .pred)
+```
+
+Notice how LASSO accurately recovers `Gene_01`, `Gene_02`, `Gene_03`, and `Gene_04` with the right signs and magnitudes while zeroing out nearly all of the 56 noise genes!
+
+---
+
+# 5. Example 4 (Genomics / Healthcare): Unsupervised Subtype Discovery (PCA + K-Means)
+
+What if you **don't have an outcome label ($Y$)**?
+
+**Research Scenario:** You collect 15 gene expression markers from 300 tumor biopsies (this exact same code works for 15 personality survey items in psychology or 15 neighborhood indicators in sociology). You suspect there are hidden patient subtypes, so you use **PCA** to visualize the 15-dimensional space and **K-Means** to cluster the samples automatically.
+
+```{r unsupervised-pca-kmeans}
+set.seed(123)
+n_per_group <- 100
+n_markers <- 15
+
+# Simulate 3 distinct biological subtypes (each overexpresses a different gene block)
+subtype_A <- matrix(rnorm(n_per_group * n_markers, 0, 1), nrow = n_per_group)
+subtype_A[, 1:5] <- subtype_A[, 1:5] + 2.0
+
+subtype_B <- matrix(rnorm(n_per_group * n_markers, 0, 1), nrow = n_per_group)
+subtype_B[, 6:10] <- subtype_B[, 6:10] + 2.0
+
+subtype_C <- matrix(rnorm(n_per_group * n_markers, 0, 1), nrow = n_per_group)
+subtype_C[, 11:15] <- subtype_C[, 11:15] + 2.0
+
+# Combine into an UNLABELED expression matrix
+expr_matrix <- rbind(subtype_A, subtype_B, subtype_C)
+colnames(expr_matrix) <- sprintf("Marker_%02d", 1:n_markers)
+
+# Store true labels separately (hidden from the algorithms!)
+true_subtypes <- factor(rep(c("Subtype_A", "Subtype_B", "Subtype_C"), each = n_per_group))
+
+# --- 1. PCA: Compress 15 markers into Principal Components ---
+pca_res <- prcomp(expr_matrix, center = TRUE, scale. = TRUE)
+
+# Check how much variance PC1 and PC2 explain
+var_explained <- round(100 * (pca_res$sdev^2 / sum(pca_res$sdev^2)), 1)
+cat("PC1 explains", var_explained[1], "% and PC2 explains", var_explained[2], "% of variance.\n")
+
+# --- 2. K-Means Clustering on the scaled expression data ---
+# nstart = 25 runs 25 random initializations and keeps the best clustering
+km_res <- kmeans(scale(expr_matrix), centers = 3, nstart = 25)
+
+# --- 3. Visualize Discovered Clusters in PCA Space ---
+pca_plot_df <- as_tibble(pca_res$x[, 1:2]) %>%
+  mutate(
+    Discovered_Cluster = factor(km_res$cluster),
+    True_Subtype = true_subtypes
+  )
+
+ggplot(pca_plot_df, aes(x = PC1, y = PC2, color = Discovered_Cluster, shape = True_Subtype)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  labs(
+    title = "Unsupervised Subtype Discovery: PCA + K-Means",
+    subtitle = "Colors = ML-discovered clusters (no labels used); Shapes = True underlying subtypes",
+    x = paste0("PC1 (", var_explained[1], "% variance)"),
+    y = paste0("PC2 (", var_explained[2], "% variance)")
+  ) +
+  theme_minimal()
+
+# Peek behind the curtain: Did K-Means recover the true biological subtypes?
+table(True_Subtype = true_subtypes, Discovered_Cluster = km_res$cluster)
+```
+
+---
+
+# 6. Practical Guardrails for Your Own Research
+
+1. **Prevent Data Leakage:** Always split your data (`initial_split`) *before* scaling, imputing, or selecting variables. Putting preprocessing inside a `tidymodels` `recipe()` guarantees that test data never leaks into training statistics.
+2. **Always Set a Seed:** Random Forests, K-Means, `missForest`, and data splits all rely on random numbers. Put `set.seed()` at the top of every chunk so your paper or thesis is 100% reproducible.
+3. **Check Your Data Types:** Convert character strings to `factor` before modeling, and remove ID columns (`Patient_ID`, `Sample_ID`) so algorithms don't memorize row numbers.
+4. **Prediction vs. Inference:** ML models like Random Forest excel at **prediction** and capturing complex interactions, whereas traditional models (`lm`, `glm`) excel at **interpretable effect sizes and p-values**. Strong research often pairs both.
+
+---
+
+# 7. Student Challenges
+
+Pick the challenge closest to your research field (or try all four!):
+
+1. **Healthcare / Sociology (Imputation Robustness):** Modify `prodNA()` in Section 2 to introduce **30%** missingness (`noNA = 0.30`). Rerun `missForest`. How much does the `MAPE` increase compared to Mean Imputation?
+2. **Psychology (Algorithm Swap):** In Section 3, swap `rf_spec` from a Random Forest to a Logistic Regression (`logistic_reg() %>% set_engine("glm") %>% set_mode("classification")`). Compare the test-set ROC-AUC of both models. Why might Random Forest outperform Logistic Regression on this dataset?
+3. **DNA / Genomics (LASSO vs. Ridge):** In Section 4, change `mixture = 1` (LASSO) to `mixture = 0` (Ridge Regression) and rerun. How many genes now have non-zero coefficients, and why does that matter for biomarker discovery?
+4. **Unsupervised Exploration (Choosing $K$):** In Section 5, rerun `kmeans()` with `centers = 2` and `centers = 4`. Inspect the resulting PCA plots—how can you tell visually when $K$ is too small or too large?

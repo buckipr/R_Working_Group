@@ -68,8 +68,9 @@ and Computational methods in Demography (with a healthcare big data analysis twi
 
 * Nov 23rd: Machine Learning and Imputation using missForest and parallelize
 	- [files_healthcare](https://github.com/buckipr/R_Working_Group/tree/main/imputation/)
+	- Make sure to download both the RMD files and ppt to follow along ^
 
-* Dec 7th: Adanced Genomics Data and Special Session 1
+* Dec 7th: Advanced Genomics Data and Special Session 1
 	- 
 
 ## Schedule for Spring 2025

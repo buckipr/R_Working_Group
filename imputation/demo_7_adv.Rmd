@@ -1,0 +1,810 @@
+---
+title: "Advanced Machine Learning & Research Applications in R"
+subtitle: "Imbalanced Data, Model Bake-Offs, Explainable AI (SHAP), UMAP/HDBSCAN, and NLP"
+author: "Neel Agarwal"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    theme: united
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center"
+)
+
+# Run this line ONCE in your Console to install all required packages:
+# install.packages(c(
+#   "tidyverse", "tidymodels", "themis", "xgboost", "ranger", "glmnet",
+#   "shapviz", "uwot", "dbscan", "textrecipes", "tokenizers", "stopwords"
+# ))
+
+library(tidyverse)
+library(tidymodels)  # Includes recipes, parsnip, workflows, workflowsets, tune, yardstick
+library(themis)      # Handling class imbalance (SMOTE, upsampling, downsampling)
+library(xgboost)     # Gradient Boosted Trees
+library(ranger)      # Fast Random Forests
+library(glmnet)      # Penalized Regression (LASSO / Ridge / Elastic Net)
+library(shapviz)     # Explainable AI (SHAP plots)
+library(uwot)        # UMAP non-linear dimensionality reduction
+library(dbscan)      # HDBSCAN density-based clustering
+library(textrecipes) # NLP preprocessing inside tidymodels recipes
+library(stopwords)
+library(tokenizers)
+
+tidymodels_prefer()
+```
+
+# 1. Moving Beyond the Basics: Real-World ML Challenges
+
+In Module 1, our datasets were balanced, cleanly formatted, and linear enough for PCA. Real research data in **healthcare, sociology, psychology, and genomics** rarely behaves that politely.
+
+| Real-World Problem | Why Basic ML Fails | Advanced Solution | R Packages |
+| :--- | :--- | :--- | :--- |
+| **Rare Events** (e.g., 8% sepsis or rare genetic disorder) | Predicting "No" for everyone gives 92% accuracy while missing every sick patient. | **SMOTE** oversampling, **PR-AUC** evaluation, and **Threshold Tuning** | `themis`, `yardstick` |
+| **Which Model Wins?** | Testing one model at a time is slow and prone to ad-hoc bias. | **Workflow Sets** (systematic multi-model & multi-recipe bake-off) | `workflowsets` |
+| **"Black-Box" Resistance** | Clinicians and peer reviewers won't trust a model that can't explain individual predictions. | **SHAP Values** (global direction, non-linear curves, & per-patient explanations) | `shapviz`, `xgboost` |
+| **Curved Biological Manifolds & Outliers** | PCA assumes straight lines; K-Means forces you to guess $K$ and hides noise inside clusters. | **UMAP** + **HDBSCAN** (finds irregular shapes, auto-selects $K$, flags outliers) | `uwot`, `dbscan` |
+| **Unstructured Text** (therapy notes, open-ended surveys) | Standard algorithms only accept numeric tables. | **Text-as-Data NLP** (Tokenization, Stopwords, TF-IDF + LASSO) | `textrecipes`, `glmnet` |
+
+---
+
+# 2. Example 1 (Healthcare): Rare Events, SMOTE & Multi-Model Bake-Off
+
+**Research Scenario:** You are building an early-warning model for **in-hospital sepsis**, which occurs in only **~10% of patients**.
+
+We will use **`workflowsets`** to run a fair, cross-validated tournament across **6 pipelines at once**:
+- **2 Preprocessing Recipes:** Standard vs. **SMOTE** (Synthetic Minority Oversampling Technique, which creates synthetic sepsis training examples—*only* inside the training folds, never the test set).
+- **3 Algorithms:** Elastic Net Logistic Regression (`glmnet`), Random Forest (`ranger`), and Gradient Boosted Trees (`xgboost`).
+
+## Step 1: Simulate an Imbalanced Clinical Cohort (~10% Positive Rate)
+
+```{r simulate-sepsis}
+set.seed(42)
+n_clin <- 2000
+
+sepsis_data <- tibble(
+  Age               = round(rnorm(n_clin, mean = 62, sd = 15)),
+  Lactate           = pmax(0.5, rlnorm(n_clin, meanlog = 0.4, sdlog = 0.55)),
+  Heart_Rate        = round(rnorm(n_clin, mean = 88, sd = 18)),
+  WBC_Count         = pmax(1.5, rnorm(n_clin, mean = 9.5, sd = 3.5)),
+  Comorbidity_Index = rpois(n_clin, lambda = 2),
+  Ward              = factor(sample(c("ED", "ICU", "General"), n_clin,
+                                    replace = TRUE, prob = c(0.4, 0.2, 0.4)))
+) %>%
+  mutate(
+    # Non-linear clinical risk (elevated lactate + tachycardia spikes sepsis risk)
+    log_odds = -4.6 +
+      0.85 * Lactate +
+      0.03 * (Heart_Rate - 85) +
+      0.15 * (WBC_Count - 9) +
+      0.25 * Comorbidity_Index +
+      if_else(Ward == "ICU", 0.9, 0) +
+      if_else(Lactate > 2.5 & Heart_Rate > 100, 1.5, 0),
+    prob_sepsis = plogis(log_odds),
+    # Put "Sepsis" FIRST so yardstick treats it as the positive event of interest
+    Sepsis_Risk = factor(if_else(runif(n_clin) < prob_sepsis, "Sepsis", "No_Sepsis"),
+                         levels = c("Sepsis", "No_Sepsis"))
+  ) %>%
+  select(-log_odds, -prob_sepsis)
+
+# Check class imbalance
+sepsis_data %>%
+  count(Sepsis_Risk) %>%
+  mutate(pct = round(100 * n / sum(n), 1))
+```
+
+## Step 2: Build the `workflow_set()` Tournament
+
+Notice how `step_dummy()` comes **before** `step_smote()` because SMOTE computes nearest neighbors using numeric coordinates.
+
+```{r workflowset-bakeoff}
+set.seed(2026)
+
+# 1. Stratified Split & 5-Fold Cross-Validation
+sepsis_split <- initial_split(sepsis_data, prop = 0.80, strata = Sepsis_Risk)
+sepsis_train <- training(sepsis_split)
+sepsis_test  <- testing(sepsis_split)
+sepsis_folds <- vfold_cv(sepsis_train, v = 5, strata = Sepsis_Risk)
+
+# 2. Define Two Recipes (Standard vs. SMOTE)
+rec_standard <- recipe(Sepsis_Risk ~ ., data = sepsis_train) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+
+# over_ratio = 0.5 upsamples Sepsis until it is half as large as No_Sepsis
+# Note: step_smote() automatically skips test/assessment folds (no data leakage!)
+rec_smote <- rec_standard %>%
+  step_smote(Sepsis_Risk, over_ratio = 0.5)
+
+# 3. Define Three Model Specifications
+spec_glmnet <- logistic_reg(penalty = 0.01, mixture = 0.5) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+
+spec_rf <- rand_forest(trees = 300, min_n = 10) %>%
+  set_engine("ranger") %>%
+  set_mode("classification")
+
+spec_xgb <- boost_tree(trees = 200, tree_depth = 4, learn_rate = 0.05) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+# 4. Cross all 2 Recipes x 3 Models = 6 Workflows
+sepsis_wfs <- workflow_set(
+  preproc = list(std = rec_standard, smote = rec_smote),
+  models  = list(glmnet = spec_glmnet, rf = spec_rf, xgb = spec_xgb),
+  cross   = TRUE
+)
+
+# 5. Evaluate All 6 Workflows on 5-Fold CV Using Imbalance-Aware Metrics
+# PR-AUC (Precision-Recall AUC) is far more informative than Accuracy for rare diseases
+clin_metrics <- metric_set(pr_auc, roc_auc, sens, spec, f_meas)
+
+wf_results <- sepsis_wfs %>%
+  workflow_map(
+    "fit_resamples",
+    resamples = sepsis_folds,
+    metrics   = clin_metrics,
+    seed      = 2026
+  )
+
+# Print the Leaderboard Ranked by PR-AUC
+rank_results(wf_results, rank_metric = "pr_auc", select_best = TRUE) %>%
+  filter(.metric == "pr_auc") %>%
+  select(rank, wflow_id, mean, std_err)
+
+# Visualize All 6 Competitors
+autoplot(wf_results, metric = "pr_auc", select_best = TRUE) +
+  labs(
+    title = "6-Model Clinical Bake-Off (5-Fold Cross-Validation)",
+    subtitle = "Ranked by Precision-Recall AUC (higher is better for rare events)"
+  ) +
+  theme_minimal()
+```
+
+## Step 3: Fit the Winner & Tune the Clinical Probability Threshold
+
+Even a strong model uses a default **0.50 probability cutoff** to predict `"Sepsis"`. In an ER or ICU, missing a true sepsis case (False Negative) is far deadlier than an extra lab check (False Positive). Lowering the decision threshold (e.g., to **0.25**) dramatically boosts **Sensitivity (Recall)**.
+
+```{r threshold-tuning}
+# Automatically extract the #1 workflow from the leaderboard
+best_id <- rank_results(wf_results, rank_metric = "pr_auc", select_best = TRUE) %>%
+  filter(.metric == "pr_auc") %>%
+  slice(1) %>%
+  pull(wflow_id)
+
+cat("Winning Pipeline:", best_id, "\n")
+
+best_wf   <- extract_workflow(wf_results, id = best_id)
+final_fit <- last_fit(best_wf, split = sepsis_split, metrics = clin_metrics)
+
+test_preds <- collect_predictions(final_fit)
+
+# Probability metrics on unseen test patients (no `estimate =` for prob metrics!)
+bind_rows(
+  pr_auc(test_preds, truth = Sepsis_Risk, .pred_Sepsis),
+  roc_auc(test_preds, truth = Sepsis_Risk, .pred_Sepsis)
+)
+
+# Compare Default 0.50 Threshold vs. High-Sensitivity 0.25 Screening Threshold
+threshold_compare <- test_preds %>%
+  mutate(
+    pred_25 = factor(if_else(.pred_Sepsis >= 0.25, "Sepsis", "No_Sepsis"),
+                     levels = c("Sepsis", "No_Sepsis"))
+  )
+
+bind_rows(
+  sens(threshold_compare, truth = Sepsis_Risk, estimate = .pred_class) %>% mutate(Cutoff = "0.50 (Default)"),
+  spec(threshold_compare, truth = Sepsis_Risk, estimate = .pred_class) %>% mutate(Cutoff = "0.50 (Default)"),
+  sens(threshold_compare, truth = Sepsis_Risk, estimate = pred_25)     %>% mutate(Cutoff = "0.25 (Clinical Screening)"),
+  spec(threshold_compare, truth = Sepsis_Risk, estimate = pred_25)     %>% mutate(Cutoff = "0.25 (Clinical Screening)")
+) %>%
+  select(Cutoff, .metric, .estimate) %>%
+  pivot_wider(names_from = .metric, values_from = .estimate)
+```
+
+---
+
+# 3. Example 2 (Sociology & Psychology): Explainable AI with SHAP (`shapviz`)
+
+**Research Scenario:** Suppose you fit an `xgboost` model predicting **`Wellbeing_Score` (0–100)** from income, age, education, commute time, and neighborhood social cohesion.
+
+Variable importance (`vip`) only tells you *how much* a variable matters—not *which direction* it pushes predictions, whether the effect is curved, or *why* Participant #1 got a score of 58 instead of 72.
+
+**SHAP (SHapley Additive exPlanations)** borrows from cooperative game theory to decompose every individual prediction into exact additive contributions from each variable:
+$$\text{Prediction}_i = \text{Baseline Average} + \text{SHAP}_{\text{Income}} + \text{SHAP}_{\text{Age}} + \dots + \text{SHAP}_{\text{Commute}}$$
+
+## Step 1: Simulate Realistic Social Science Non-Linearities
+
+We bake in two famous empirical patterns so we can watch SHAP discover them automatically:
+1. **Diminishing Returns of Income:** Higher income strongly lifts wellbeing up to ~$75k, then flattens out.
+2. **Midlife U-Curve:** Wellbeing dips around age 45–50 and rises in older adulthood.
+
+```{r simulate-soc-shap}
+set.seed(77)
+n_soc <- 1500
+
+soc_data <- tibble(
+  Household_Income  = round(pmin(pmax(rlnorm(n_soc, meanlog = 10.9, sdlog = 0.6), 15000), 220000)),
+  Age               = round(runif(n_soc, min = 20, max = 80)),
+  Social_Cohesion   = rnorm(n_soc, mean = 50, sd = 12),
+  Daily_Commute_Min = round(pmax(0, rnorm(n_soc, mean = 32, sd = 18))),
+  Education         = factor(sample(c("HS", "College", "Grad"), n_soc,
+                                    replace = TRUE, prob = c(0.35, 0.45, 0.20)),
+                             levels = c("HS", "College", "Grad")),
+  Neighborhood      = factor(sample(c("Urban", "Suburban", "Rural"), n_soc,
+                                    replace = TRUE, prob = c(0.4, 0.4, 0.2)))
+) %>%
+  mutate(
+    # Non-linear ground truth: log(Income) + U-shaped Age + Commute penalty + Cohesion interaction
+    Wellbeing_Score = 40 +
+      9 * log(Household_Income / 30000) +
+      0.018 * (Age - 47)^2 +
+      0.35 * (Social_Cohesion - 50) -
+      0.18 * Daily_Commute_Min +
+      if_else(Education == "Grad", 3.5, if_else(Education == "College", 1.5, 0)) +
+      if_else(Neighborhood == "Urban" & Social_Cohesion < 40, -6, 0) +
+      rnorm(n_soc, mean = 0, sd = 4)
+  )
+```
+
+## Step 2: Fit `xgboost` & Extract Exact TreeSHAP Values
+
+> **Pro Tip for `shapviz` + `tidymodels`:** Using `step_integer(all_nominal_predictors())` keeps a 1-to-1 match between the numeric matrix XGBoost needs and the human-readable factor labels we want on our plots.
+
+```{r fit-xgb-shap}
+set.seed(2026)
+
+soc_split <- initial_split(soc_data, prop = 0.80)
+soc_train <- training(soc_split)
+soc_test  <- testing(soc_split)
+
+# Integer-encode factors so predictor names stay identical for clean SHAP plots
+soc_recipe <- recipe(Wellbeing_Score ~ ., data = soc_train) %>%
+  step_integer(all_nominal_predictors())
+
+xgb_reg_spec <- boost_tree(
+  trees      = 250,
+  tree_depth = 4,
+  learn_rate = 0.05
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("regression")
+
+xgb_wf <- workflow() %>%
+  add_recipe(soc_recipe) %>%
+  add_model(xgb_reg_spec)
+
+xgb_fit <- fit(xgb_wf, data = soc_train)
+
+# Check test-set RMSE and R-squared
+soc_preds <- soc_test %>%
+  select(Wellbeing_Score) %>%
+  bind_cols(predict(xgb_fit, soc_test))
+
+metrics(soc_preds, truth = Wellbeing_Score, estimate = .pred)
+
+# Build the SHAP object on the unseen test participants
+X_matrix <- extract_recipe(xgb_fit) %>%
+  bake(new_data = soc_test, all_predictors(), composition = "matrix")
+
+# Keep original factor labels in exact matching column order for display
+X_display <- soc_test %>%
+  select(all_of(colnames(X_matrix)))
+
+shp <- shapviz(
+  object = extract_fit_engine(xgb_fit),
+  X_pred = X_matrix,
+  X      = X_display
+)
+```
+
+## Step 3: Three Essential XAI Diagnostic Plots
+
+```{r plot-shap}
+# 1. Global Beeswarm Plot: Shows BOTH importance AND direction of every feature
+sv_importance(shp, kind = "beeswarm", show_numbers = TRUE) +
+  labs(title = "Global Feature Impact on Wellbeing (SHAP Beeswarm)") +
+  theme_minimal()
+
+# 2. Dependence Plots: Watch XGBoost recover our exact hidden curves!
+sv_dependence(shp, v = "Household_Income", color_var = "auto") +
+  labs(title = "SHAP Dependence: Diminishing Returns of Household Income") +
+  theme_minimal()
+
+sv_dependence(shp, v = "Age", color_var = "auto") +
+  labs(title = "SHAP Dependence: The Midlife Wellbeing U-Curve") +
+  theme_minimal()
+
+# 3. Individual Waterfall Plot: Explain ONE specific participant's predicted score
+sv_waterfall(shp, row_id = 1) +
+  labs(title = "Local Explanation: Why Did Participant #1 Receive This Score?")
+```
+
+---
+
+# 4. Example 3 (DNA & Single-Cell Genomics): UMAP + HDBSCAN
+
+In Module 1, we used **PCA + K-Means**. That breaks down in modern single-cell RNA-seq (and complex psychometric profiles) for two reasons:
+1. **PCA is strictly linear:** It flattens curved cell differentiation trajectories onto straight axes. **UMAP (`uwot`)** preserves local neighborhood topology in non-linear manifolds.
+2. **K-Means forces every point into $K$ round balls:** You must guess $K$ ahead of time, and noisy low-quality cells (e.g., sequencing doublets) get forced into real clusters. **HDBSCAN (`dbscan`)** discovers the number of clusters *automatically* based on density and explicitly flags outliers as **Cluster `0`**.
+
+## Step 1: Simulate Curved Gene Expression Trajectories + Rare Cells + Outliers
+
+```{r simulate-scrna}
+set.seed(2026)
+n_genes <- 30
+
+# Population 1 & 2: Two interlocking curved differentiation trajectories (160 cells each)
+t1 <- runif(160, 0, pi)
+pop1 <- matrix(rnorm(160 * n_genes, 0, 0.45), nrow = 160)
+pop1[, 1:6]   <- pop1[, 1:6]   + 3.5 * cos(t1)
+pop1[, 7:12]  <- pop1[, 7:12]  + 3.5 * sin(t1)
+
+t2 <- runif(160, 0, pi)
+pop2 <- matrix(rnorm(160 * n_genes, 0, 0.45), nrow = 160)
+pop2[, 1:6]   <- pop2[, 1:6]   + (1.8 - 3.5 * cos(t2))
+pop2[, 7:12]  <- pop2[, 7:12]  + (0.5 - 3.5 * sin(t2))
+pop2[, 13:18] <- pop2[, 13:18] + 2.5
+
+# Population 3: Small rare stem-cell cluster (only 45 cells)
+pop3 <- matrix(rnorm(45 * n_genes, 0, 0.4), nrow = 45)
+pop3[, 19:25] <- pop3[, 19:25] + 4.5
+
+# Outliers: 15 technical doublet / low-quality noise cells scattered randomly
+noise_cells <- matrix(runif(15 * n_genes, -5, 5), nrow = 15)
+
+expr_mat <- rbind(pop1, pop2, pop3, noise_cells)
+colnames(expr_mat) <- sprintf("Gene_%02d", 1:n_genes)
+
+true_cell_type <- factor(c(
+  rep("Lineage_A", 160),
+  rep("Lineage_B", 160),
+  rep("Rare_Stem", 45),
+  rep("Doublet_Noise", 15)
+))
+
+# Scale gene expression (z-score per gene)
+expr_scaled <- scale(expr_mat)
+```
+
+## Step 2: Compare Linear PCA vs. UMAP + HDBSCAN
+
+```{r run-umap-hdbscan}
+set.seed(2026)
+
+# 1. Linear PCA Baseline
+pca_out <- prcomp(expr_scaled)
+
+# 2. Non-Linear UMAP Embedding
+# n_neighbors controls local vs. global balance (15-30 is typical for genomics)
+umap_out <- umap(expr_scaled, n_neighbors = 15, min_dist = 0.1, n_components = 2)
+
+# 3. HDBSCAN Density Clustering on the UMAP manifold (NO need to specify K!)
+# minPts = minimum number of cells needed to form a true biological cluster
+hdb_out <- hdbscan(umap_out, minPts = 15)
+
+# Combine for visualization
+embed_df <- tibble(
+  PC1             = pca_out$x[, 1],
+  PC2             = pca_out$x[, 2],
+  UMAP1           = umap_out[, 1],
+  UMAP2           = umap_out[, 2],
+  True_Type       = true_cell_type,
+  HDBSCAN_Cluster = factor(if_else(hdb_out$cluster == 0, "0 (Outlier/Noise)",
+                                   paste("Cluster", hdb_out$cluster)))
+)
+
+# Plot A: Traditional Linear PCA
+ggplot(embed_df, aes(x = PC1, y = PC2, color = True_Type)) +
+  geom_point(size = 2, alpha = 0.8) +
+  labs(title = "Linear PCA: Struggles to Untangle Curved Trajectories & Outliers") +
+  theme_minimal()
+
+# Plot B: UMAP Colored by Unsupervised HDBSCAN Clusters
+ggplot(embed_df, aes(x = UMAP1, y = UMAP2, color = HDBSCAN_Cluster, shape = True_Type)) +
+  geom_point(size = 2.4, alpha = 0.85) +
+  labs(
+    title = "UMAP + HDBSCAN: Automatic Subtype Discovery & Outlier Detection",
+    subtitle = "HDBSCAN found the exact biological groups AND isolated noisy cells as Cluster 0"
+  ) +
+  theme_minimal()
+
+# Confusion table against hidden ground truth
+table(True_Cell_Type = true_cell_type, HDBSCAN_Cluster = hdb_out$cluster)
+```
+
+---
+
+# 5. Example 4 (Psychology & Sociology): Natural Language Processing (`textrecipes`)
+
+**Research Scenario:** You have **600 short clinical intake notes or open-ended sociology interviews** and want to flag participants expressing **High Psychological Distress** automatically.
+
+How do you feed raw sentences into Machine Learning?
+1. **Tokenize (`step_tokenize`)**: Split sentences into individual words.
+2. **Remove Stopwords (`step_stopwords`)**: Drop filler words (*"the", "and", "is"*).
+3. **TF-IDF (`step_tfidf`)**: Weight words that appear frequently in *this* note but rarely across *all* notes, turning text into a clean numeric matrix.
+4. **LASSO Logistic Regression (`glmnet`)**: Selects only the most diagnostic words!
+
+```{r nlp-textrecipes}
+set.seed(2026)
+n_notes <- 600
+
+# Helper function to simulate realistic short participant intake notes
+high_phrases <- c(
+  "severe insomnia every night", "feeling completely overwhelmed at work",
+  "constant panic attacks and racing thoughts", "exhausted and hopeless lately",
+  "deep isolation from friends", "unable to concentrate or relax",
+  "waking up anxious and drained", "crying spells and burnout"
+)
+
+low_phrases <- c(
+  "sleeping well and feeling rested", "strong support from family and friends",
+  "coping calmly with daily routine", "grateful and optimistic about goals",
+  "energized after exercise", "managing work stress effectively",
+  "hopeful and grounded this month", "enjoying social time and hobbies"
+)
+
+neutral_phrases <- c(
+  "met with doctor last week", "commuting to office three days",
+  "schedule has been busy", "checking in for routine survey",
+  "weather changed recently", "adjusting daily calendar"
+)
+
+make_note <- function(is_high) {
+  primary <- if (is_high) sample(high_phrases, 2) else sample(low_phrases, 2)
+  # Add occasional mixed/ambiguous signal so the task isn't trivially 100%
+  if (runif(1) < 0.18) {
+    primary[2] <- if (is_high) sample(low_phrases, 1) else sample(high_phrases, 1)
+  }
+  paste(c(primary, sample(neutral_phrases, 1)), collapse = ". ")
+}
+
+is_high_vec <- rbinom(n_notes, 1, 0.45) == 1
+
+notes_data <- tibble(
+  Note_Text      = map_chr(is_high_vec, make_note),
+  Distress_Level = factor(if_else(is_high_vec, "High_Distress", "Low_Distress"),
+                          levels = c("High_Distress", "Low_Distress"))
+)
+
+# Peek at a few raw text entries
+notes_data %>% slice(1:4)
+```
+
+## Build & Evaluate the Text Classification Pipeline
+
+```{r fit-nlp-model}
+set.seed(2026)
+
+notes_split <- initial_split(notes_data, prop = 0.80, strata = Distress_Level)
+notes_train <- training(notes_split)
+notes_test  <- testing(notes_split)
+
+# NLP Recipe: Raw Text -> Tokens -> Stopwords Removed -> Top 100 Words -> TF-IDF
+text_recipe <- recipe(Distress_Level ~ Note_Text, data = notes_train) %>%
+  step_tokenize(Note_Text) %>%
+  step_stopwords(Note_Text) %>%
+  step_tokenfilter(Note_Text, max_tokens = 100) %>%
+  step_tfidf(Note_Text)
+
+# LASSO Logistic Regression excels at sparse, high-dimensional text matrices
+text_spec <- logistic_reg(penalty = 0.02, mixture = 1) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+
+text_fit <- workflow() %>%
+  add_recipe(text_recipe) %>%
+  add_model(text_spec) %>%
+  fit(data = notes_train)
+
+# Evaluate on unseen test notes
+text_preds <- notes_test %>%
+  select(Distress_Level) %>%
+  bind_cols(
+    predict(text_fit, notes_test),
+    predict(text_fit, notes_test, type = "prob")
+  )
+
+conf_mat(text_preds, truth = Distress_Level, estimate = .pred_class)
+roc_auc(text_preds, truth = Distress_Level, .pred_High_Distress)
+```
+
+## Inspect Which Words the Model Learned
+
+> **R Convention Note:** In `glmnet` binary logistic regression, positive coefficients predict the **2nd** factor level (`Low_Distress`), while negative coefficients predict the **1st** factor level (`High_Distress`). Flipping the sign (`-estimate`) makes positive bars directly represent higher distress!
+
+```{r plot-nlp-words}
+word_weights <- text_fit %>%
+  extract_fit_parsnip() %>%
+  tidy() %>%
+  filter(term != "(Intercept)", estimate != 0) %>%
+  mutate(
+    word = str_remove(term, "^tfidf_Note_Text_"),
+    distress_weight = -estimate, # Positive = pushes toward High_Distress
+    direction = if_else(distress_weight > 0, "Predicts High Distress", "Predicts Low Distress")
+  ) %>%
+  group_by(direction) %>%
+  slice_max(abs(distress_weight), n = 8) %>%
+  ungroup()
+
+ggplot(word_weights, aes(x = reorder(word, distress_weight), y = distress_weight, fill = direction)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("Predicts High Distress" = "firebrick", "Predicts Low Distress" = "steelblue")) +
+  labs(
+    title = "Most Diagnostic Words Learned by LASSO NLP",
+    x = NULL,
+    y = "LASSO Weight (Positive = Higher Distress Risk)",
+    fill = NULL
+  ) +
+  theme_minimal()
+```
+
+---
+
+# 6. Exploration Launchpad: Frontier ML Topics in R
+
+Want to take your thesis, lab work, or final project even further? Every snippet below is a **ready-to-explore starting point** (`eval = FALSE` so you don't need to install these optional packages until you pick one).
+
+### A. Survival Machine Learning (`censored` + `tidymodels`)
+*Best for:* Healthcare oncology, epidemiology, sociology time-to-event (time until relapse, graduation, or job placement) when some patients drop out (**right-censored data**).
+
+```{r preview-survival}
+# install.packages(c("censored", "survival", "aorsf"))
+library(censored)
+library(survival)
+
+# Simulate a standalone clinical survival cohort (right-censored time-to-event data)
+set.seed(2026)
+n_surv <- 600
+
+clinical_data <- tibble(
+  age       = round(rnorm(n_surv, mean = 62, sd = 11)),
+  stage     = factor(
+    sample(c("Stage_I", "Stage_II", "Stage_III", "Stage_IV"), n_surv,
+           replace = TRUE, prob = c(0.25, 0.30, 0.25, 0.20)),
+    levels = c("Stage_I", "Stage_II", "Stage_III", "Stage_IV")
+  ),
+  biomarker = round(rlnorm(n_surv, meanlog = 1.1, sdlog = 0.55), 2)
+) %>%
+  mutate(
+    stage_eff = case_when(
+      stage == "Stage_I"   ~ 0.0,
+      stage == "Stage_II"  ~ 0.4,
+      stage == "Stage_III" ~ 0.9,
+      stage == "Stage_IV"  ~ 1.5
+    ),
+    # Monthly hazard rate rises with age, disease stage, and biomarker level
+    hazard_rate = 0.014 * exp(0.03 * (age - 60) + stage_eff + 0.12 * biomarker),
+    true_time   = rexp(n_surv, rate = hazard_rate),
+    censor_time = runif(n_surv, min = 18, max = 60),
+    # Observed time in months; status = 1 (event occurred), 0 (right-censored)
+    time        = round(pmax(0.5, pmin(true_time, censor_time)), 1),
+    status      = as.integer(true_time <= censor_time)
+  ) %>%
+  select(time, status, age, stage, biomarker)
+
+clinical_split <- initial_split(clinical_data, prop = 0.80)
+clinical_train <- training(clinical_split)
+clinical_test  <- testing(clinical_split)
+
+# Fit a Random Survival Forest directly inside tidymodels!
+surv_spec <- rand_forest(trees = 500) %>%
+  set_engine("aorsf") %>%
+  set_mode("censored regression")
+
+surv_fit <- surv_spec %>%
+  fit(Surv(time, status) ~ age + stage + biomarker, data = clinical_train)
+
+# Predict probability of survival at 12, 24, and 36 months
+surv_preds <- predict(surv_fit, new_data = clinical_test, type = "survival", eval_time = c(12, 24, 36))
+
+# Preview unnested predictions for the first 3 test patients
+surv_preds %>%
+  slice(1:3) %>%
+  mutate(patient_id = row_number()) %>%
+  unnest(.pred)
+```
+
+### B. Causal Machine Learning (`grf` — Generalized Random Forests)
+*Best for:* Sociology policy evaluations, psychology interventions, and personalized medicine. Instead of asking *"Who will get sick?"* (prediction), **Causal Forests** ask *"For WHICH subgroup of people does this treatment/policy actually work best?"* (Heterogeneous Treatment Effects).
+
+```{r preview-causal}
+# install.packages("grf")
+library(grf)
+
+# Simulate covariates, randomized treatment (0/1), and heterogeneous treatment effects
+set.seed(2026)
+n_causal <- 800
+
+covariates_matrix <- cbind(
+  age      = round(rnorm(n_causal, mean = 45, sd = 12)),
+  income_k = round(rlnorm(n_causal, meanlog = 4.0, sdlog = 0.5), 1),
+  baseline = rnorm(n_causal, mean = 50, sd = 10)
+)
+
+treatment_vec <- rbinom(n_causal, size = 1, prob = 0.5)
+
+# Treatment benefit is stronger for younger participants with lower baseline scores
+true_tau    <- 6 - 0.08 * (covariates_matrix[, "age"] - 45) - 0.15 * (covariates_matrix[, "baseline"] - 50)
+outcome_vec <- 50 + 0.4 * covariates_matrix[, "baseline"] + true_tau * treatment_vec + rnorm(n_causal, 0, 3)
+
+# X = participant covariates (matrix), Y = outcome, W = treatment assignment (0/1)
+cf_model <- causal_forest(X = covariates_matrix, Y = outcome_vec, W = treatment_vec)
+
+# Estimate each individual's personalized treatment effect (CATE)
+individual_effects <- predict(cf_model)$predictions
+summary(individual_effects)
+```
+
+### C. Algorithmic Fairness & Bias Auditing (`yardstick` Grouped Metrics)
+*Best for:* Every healthcare, sociology, and psychology project! A model with 85% overall accuracy can still perform poorly on an underrepresented demographic subgroup. Always audit performance **across groups**:
+
+```{r preview-fairness}
+# Attach demographic subgroup (e.g., Ward, Gender, Age_Group) to your test predictions
+fairness_audit <- test_preds %>%
+  bind_cols(sepsis_test %>% select(Ward)) %>%
+  group_by(Ward) %>%
+  summarise(
+    n           = n(),
+    sensitivity = sens_vec(truth = Sepsis_Risk, estimate = .pred_class),
+    specificity = spec_vec(truth = Sepsis_Risk, estimate = .pred_class),
+    roc_auc     = roc_auc_vec(truth = Sepsis_Risk, estimate = .pred_Sepsis)
+  )
+fairness_audit
+```
+
+### D. Model Stacking (`stacks`) & Native R Deep Learning (`torch`)
+
+#### 1. Model Stacking (`stacks`)
+*Best for:* Squeezing extra predictive accuracy out of diverse model families by training a regularized meta-learner to weight predictions from your Elastic Net, Random Forest, and XGBoost pipelines. Because `stacks` requires saved out-of-fold predictions and workflow objects, we re-run `sepsis_wfs` from Section 2 with `control_stack_resamples()`.
+
+```{r preview-stacks, eval=FALSE}
+# install.packages("stacks")
+library(stacks)
+
+# Re-fit the 6-pipeline Sepsis tournament from Section 2 with stacking controls enabled
+# (sets save_pred = TRUE and save_workflow = TRUE automatically)
+stack_res <- sepsis_wfs %>%
+  workflow_map(
+    "fit_resamples",
+    resamples = sepsis_folds,
+    metrics   = clin_metrics,
+    control   = control_stack_resamples(),
+    seed      = 2026
+  )
+
+# Build the meta-ensemble: add all candidates -> learn blend weights -> fit winning members
+set.seed(2026)
+sepsis_stack <- stacks() %>%
+  add_candidates(stack_res) %>%
+  blend_predictions() %>%
+  fit_members()
+
+# Inspect which candidate models received non-zero stacking weights
+sepsis_stack
+autoplot(sepsis_stack, type = "weights") +
+  labs(title = "Stacked Ensemble Member Weights") +
+  theme_minimal()
+
+# Evaluate the stacked ensemble on unseen test patients
+stack_preds <- sepsis_test %>%
+  select(Sepsis_Risk) %>%
+  bind_cols(predict(sepsis_stack, new_data = sepsis_test, type = "prob"))
+
+bind_rows(
+  pr_auc(stack_preds, truth = Sepsis_Risk, .pred_Sepsis),
+  roc_auc(stack_preds, truth = Sepsis_Risk, .pred_Sepsis)
+)
+```
+
+#### 2. Deep Learning Without Python (`torch` + `luz`)
+*Best for:* Neural networks, medical image CNNs, or genomic sequence models directly inside native R (backed by C++ LibTorch). Below, we simulate 600 one-hot encoded DNA sequences (50 base pairs each) where half contain a hidden `"GATAAG"` transcription-factor motif, then train a **1D Convolutional Neural Network** to detect it.
+
+```{r preview-torch}
+# install.packages(c("torch", "luz"))
+# Run torch::install_torch() once after installing to download the C++ LibTorch backend
+library(torch)
+library(luz)
+
+set.seed(2026)
+torch_manual_seed(2026)
+
+# 1. Simulate 600 one-hot encoded DNA sequences: shape (N, 4 channels [A,C,G,T], 50 bp)
+n_seq   <- 600
+seq_len <- 50
+motif   <- c(3, 1, 4, 1, 1, 3) # "GATAAG" (A=1, C=2, G=3, T=4)
+
+y_vec <- rbinom(n_seq, size = 1, prob = 0.5)
+x_arr <- array(0, dim = c(n_seq, 4, seq_len))
+pos_idx <- seq_len(seq_len)
+
+for (i in seq_len(n_seq)) {
+  bases <- sample(1:4, seq_len, replace = TRUE)
+  if (y_vec[i] == 1) {
+    start_pos <- sample(1:(seq_len - length(motif) + 1), 1)
+    bases[start_pos:(start_pos + length(motif) - 1)] <- motif
+  }
+  x_arr[cbind(i, bases, pos_idx)] <- 1
+}
+
+# 2. Split into 80% Train / 20% Test tensors and wrap in DataLoaders
+train_idx <- 1:480
+test_idx  <- 481:n_seq
+
+x_train <- torch_tensor(x_arr[train_idx, , ], dtype = torch_float())
+y_train <- torch_tensor(y_vec[train_idx], dtype = torch_float())$unsqueeze(2)
+x_test  <- torch_tensor(x_arr[test_idx, , ], dtype = torch_float())
+y_test  <- torch_tensor(y_vec[test_idx], dtype = torch_float())$unsqueeze(2)
+
+train_dl <- dataloader(tensor_dataset(x_train, y_train), batch_size = 32, shuffle = TRUE)
+test_dl  <- dataloader(tensor_dataset(x_test, y_test),   batch_size = 32, shuffle = FALSE)
+
+# 3. Define a lightweight 1D-CNN (scans 6-bp windows across the 4 nucleotide channels)
+dna_cnn <- nn_module(
+  "DNA_1D_CNN",
+  initialize = function() {
+    self$conv1 <- nn_conv1d(in_channels = 4, out_channels = 16, kernel_size = 6)
+    self$pool  <- nn_adaptive_max_pool1d(output_size = 1)
+    self$fc    <- nn_linear(16, 1)
+  },
+  forward = function(x) {
+    x %>%
+      self$conv1() %>%                 # (batch, 16, 45)
+      nnf_relu() %>%
+      self$pool() %>%                  # (batch, 16, 1) - motif detection anywhere in sequence
+      torch_flatten(start_dim = 2) %>% # (batch, 16)
+      self$fc()                        # (batch, 1) raw logit
+  }
+)
+
+# 4. Train declaratively with luz (handles epochs, batches, and GPU/CPU automatically)
+cnn_fit <- dna_cnn %>%
+  luz::setup(
+    loss      = nn_bce_with_logits_loss(),
+    optimizer = optim_adam,
+    metrics   = list(luz_metric_binary_accuracy_with_logits())
+  ) %>%
+  set_opt_hparams(lr = 0.01) %>%
+  fit(train_dl, epochs = 15, valid_data = test_dl)
+
+# 5. Predict probabilities on unseen test DNA sequences and compute ROC-AUC
+test_probs <- cnn_fit %>%
+  predict(test_dl) %>%
+  torch_sigmoid() %>%
+  as_array() %>%
+  as.numeric()
+
+tibble(
+  truth       = factor(if_else(y_vec[test_idx] == 1, "Motif", "Background"),
+                       levels = c("Motif", "Background")),
+  .pred_Motif = test_probs
+) %>%
+  roc_auc(truth = truth, .pred_Motif)
+```
+---
+
+# 7. Independent Exploration Lab (Choose Your Research Track)
+
+Pick **one** track below to extend this notebook into a mini research report:
+
+1. **Healthcare Track (Fairness + Tuning):**
+   - Take the Sepsis dataset in Section 2 and run a **Fairness Audit** (using Section 6C) across `Ward` (`ED`, `ICU`, `General`) and age brackets (`Age >= 65` vs. `< 65`).
+   - Next, add hyperparameter tuning (`mtry = tune()`, `tree_depth = tune()`) to `spec_xgb` using `tune_grid()` and test whether tuning improves PR-AUC more than SMOTE did.
+2. **Sociology Track (Uncovering Hidden Bias with SHAP):**
+   - In Section 3, generate a **2D interaction plot** with `sv_dependence(shp, v = "Social_Cohesion", color_var = "Neighborhood")`. Does SHAP catch the extra wellbeing penalty for low-cohesion Urban neighborhoods?
+   - Inspect `sv_waterfall()` for the highest-predicted and lowest-predicted test participants and write a 1-paragraph plain-English summary as if presenting to policymakers.
+3. **Psychology Track (N-Grams & Multimodal Models):**
+   - In Section 5, add `step_ngram(Note_Text, num_tokens = 2, min_num_tokens = 1)` right after `step_tokenize()` so the model can learn **two-word phrases** (like `"panic_attacks"` or `"sleeping_well"`). Does ROC-AUC improve?
+   - *Stretch goal:* Add a numeric column (`Sleep_Hours`) alongside `Note_Text` in the same recipe to build a **multimodal** (text + survey numbers) classifier!
+4. **DNA & Genomics Track (Sensitivity & Real Omics Data):**
+   - In Section 4, test how UMAP changes when you vary `n_neighbors` (`5`, `15`, `50`) and `min_dist` (`0.01`, `0.5`). What happens to the `Rare_Stem` cluster when `minPts` in HDBSCAN is set to `50` (larger than the rare population)?
+   - *Stretch goal:* Apply the UMAP + HDBSCAN pipeline (or LASSO from Module 1) to a real public dataset—such as `NHANES` (healthcare), `modeldata::cells` (cell biology imaging), or `forcats::gss_cat` (sociology).
