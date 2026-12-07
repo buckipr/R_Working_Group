@@ -70,8 +70,9 @@ and Computational methods in Demography (with a healthcare big data analysis twi
 	- [files_healthcare](https://github.com/buckipr/R_Working_Group/tree/main/imputation/)
 	- Make sure to download both the RMD files and ppt to follow along ^
 
-* Dec 7th: Advanced Genomics Data and Special Session 1
-	- 
+* Dec 7th: Special Session 1
+	- - [files_healthcare](https://github.com/buckipr/R_Working_Group/tree/bonus/)
+	- Make sure to download the TF_...Rmd and the walkthough document!
 
 ## Schedule for Spring 2025
 

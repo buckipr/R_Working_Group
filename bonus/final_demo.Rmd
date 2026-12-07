@@ -1,0 +1,1526 @@
+---
+title: "Real-World Clinical Data Pipeline in R"
+subtitle: "Case Study: Prostate Cancer Screening, GAHT & SDoH Disparities (NIH All of Us)"
+author: "Workshop Standalone Edition"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_depth: 3
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    code_folding: show
+    df_print: paged
+---
+
+# Welcome: How to Read This Notebook
+
+Real research scripts are rarely short—but they **always** follow a predictable architecture. Your goal in this workshop is **not** to memorize every function name. Your goal is to recognize:
+
+1. **Code Structure:** How messy, multi-row clinical tables become clean, 1-row-per-patient analytic results.
+2. **Reusable Patterns:** Why we write helper functions instead of copy-pasting blocks.
+3. **Defensive Habits:** How to guard against silent bugs (duplicate patients, `NA` filtering traps, lab unit mixups).
+
+### Comment Tag Legend (Use `Ctrl+F` / `Cmd+F` to Jump!)
+* **`[STRUCTURE]`** — Big-picture architecture (why this section sits where it does).
+* **`[TIP]`** — Tidyverse shortcuts, cleaner syntax, and core R verbs.
+* **`[NUANCE]`** — Clinical logic, statistical pitfalls, or subtle R edge cases.
+* **`[PROJECT TIDBIT]`** — Reproducible habits to carry into your own research.
+* **`[LLM STRATEGY]`** — When (and how) to prompt an LLM vs. reading/editing code yourself.
+* **`>>> [CODE NOTEBOOK #X] <<<`** — Reusable templates worth saving in your personal reference notebook.
+
+### The "Smart LLM" Rulebook for This Class
+| Do It Yourself (Build Muscle Memory) | Use an LLM Intentionally (Force Multiplier) |
+|---|---|
+| Reading a pipe top-to-bottom (`filter` -> `mutate` -> `group_by` -> `summarise`) | **New constructs** you haven't seen before (e.g., tidy evaluation `!!` / `:=`) |
+| Swapping column names, thresholds, filenames, or subgroup filters | **Specialized syntax** not worth memorizing (e.g., long regular expressions) |
+| Auditing row counts, duplicates, and missing values after every join | **Error troubleshooting** (paste the exact error + column types—never raw patient data!) |
+| Deciding clinical inclusion criteria and statistical assumptions | **Visual polish** (custom `ggplot2` themes, log-axis labels, color palettes) |
+
+### Code Notebook Index (11 Templates to Save)
+| # | Template Name | Section |
+|---|---|---|
+| **1** | Cloud Bucket CSV Loader | Section 2 |
+| **2** | First-Occurrence EHR Extractor | Section 2 |
+| **3** | Regex Drug Classifier with `case_when()` | Section 2 |
+| **4** | Long-to-Wide Multi-Column Event Pivot | Section 3B |
+| **5** | Lab Unit Harmonization Helper | Section 3C |
+| **6** | Longitudinal TTR & Rosendaal RLI | Section 5 |
+| **7** | Look-Forward Event Window Join | Section 6 |
+| **8** | STROBE / CONSORT Sequential Attrition Tracker | Section 7B |
+| **9** | Resilient Table 1 Wrapper | Section 8B |
+| **10** | Log-Scale Ridgeline Plot Template | Section 8C |
+| **11** | Crash-Proof Multivariable Logistic Regression Engine | Section 9A |
+
+---
+
+# 1. Setup, Packages & Global Constants
+
+```{r setup, include=FALSE}
+# [PROJECT TIDBIT] Global knitr chunk options control how the whole document knits.
+# Set eval = FALSE to knit this as a standalone HTML study guide on any laptop.
+# Flip to eval = TRUE when running live inside the All of Us Researcher Workbench!
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  eval    = FALSE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r packages-and-constants}
+# [STRUCTURE] Every standalone R file opens with (1) packages and (2) constants.
+# Anyone opening your notebook immediately sees its dependencies and assumptions.
+
+# [PROJECT TIDBIT] Load ONLY the packages your script actually uses!
+# Loading 40+ packages slows startup and causes "function masking"—for example,
+# loading MASS overwrites dplyr::select(), causing mysterious pipe errors.
+# [TIP] If masking ever hits, prefix explicitly: dplyr::select() or dplyr::summarise().
+
+library(tidyverse)  # Core toolkit: dplyr, tidyr, readr, stringr, ggplot2, purrr
+library(lubridate)  # Working cleanly with calendar dates and time intervals
+library(scales)     # Clean axis formatting (commas, percents, log scales)
+library(ggridges)   # Stacked ridgeline histograms / density plots
+library(tableone)   # Automated clinical "Table 1" summaries
+library(knitr)      # Clean Markdown/HTML tables via kable()
+library(broom)      # Turns raw regression outputs into tidy data frames
+
+# [PROJECT TIDBIT] Keep global constants in ALL_CAPS at the top of the file.
+# If your study cutoff date shifts next month, you edit ONE line instead of
+# hunting through hundreds of lines of code.
+WORKSPACE_BUCKET <- Sys.getenv("WORKSPACE_BUCKET")
+STUDY_END_DATE   <- as.Date("2026-01-26")
+
+# [PROJECT TIDBIT] Data Privacy & Code Sharing:
+# NEVER hardcode real participant IDs in scripts shared outside a secure enclave
+# (slides, GitHub, workshops). Keep a placeholder here and populate validated IDs
+# only inside the secure Workbench.
+MANUAL_TRANS_IDS <- c()  # Inside Workbench only: e.g., c(1234567, 7654321)
+```
+
+> **What This Chunk Does:** Loads the 7 core packages used in the pipeline and defines three global constants (`WORKSPACE_BUCKET`, `STUDY_END_DATE`, and `MANUAL_TRANS_IDS`) so environment paths and dates aren't buried inside downstream logic.
+>
+> **Expected Output:** No tables or plots print to the document (because `message = FALSE` and `warning = FALSE` suppress startup banners). In your R Environment pane, you will see three scalar/vector objects under **Values**: `WORKSPACE_BUCKET` (a `gs://...` character string in the cloud, or `""` locally), `STUDY_END_DATE` (`2026-01-26`), and `MANUAL_TRANS_IDS` (`NULL` until populated).
+
+---
+
+# 2. Reusable Helper Functions (DRY Programming)
+
+```{r helper-functions}
+# [STRUCTURE] Defining custom functions early keeps the main analysis uncluttered.
+# [PROJECT TIDBIT] Follow the "Rule of Three" (DRY = Don't Repeat Yourself):
+# If you copy-paste the same 5-line block 3+ times and only change a variable
+# name, wrap it in a function. It shrinks your script and prevents silent typos.
+
+# >>> [CODE NOTEBOOK #1: Cloud Bucket CSV Loader] <<<
+#' Download and load a CSV from Google Cloud Storage (All of Us / Terra / GCP)
+load_bucket_csv <- function(filename, lower_concept = FALSE) {
+  gsutil_cmd <- paste0("gsutil cp ", WORKSPACE_BUCKET, "/data/", filename, " .")
+  system(gsutil_cmd, intern = TRUE)
+  
+  # [TIP] show_col_types = FALSE silences readr's verbose column-type printout,
+  # keeping your console and knitted reports clean.
+  df <- read_csv(filename, show_col_types = FALSE) %>%
+    arrange(person_id)
+  
+  # [PROJECT TIDBIT] Real EHR text has chaotic casing ("PSA" vs "psa").
+  # Lowercasing once on import eliminates case-mismatch bugs downstream.
+  if (lower_concept && "standard_concept_name" %in% names(df)) {
+    df <- df %>% mutate(standard_concept_name = tolower(standard_concept_name))
+  }
+  return(df)
+}
+
+# >>> [CODE NOTEBOOK #2: First-Occurrence EHR Extractor] <<<
+#' Collapse longitudinal EHR rows to 1 earliest date + binary flag per patient
+extract_first_condition <- function(df, pattern, flag_name) {
+  date_col <- paste0("date_", flag_name)
+  
+  df %>%
+    # [TIP] str_detect(text, pattern) is the tidyverse upgrade to base grepl().
+    filter(str_detect(standard_concept_name, pattern)) %>%
+    group_by(person_id) %>%
+    # [TIP] slice_min() replaces arrange() %>% filter(row_number() == 1) in 1 line.
+    # [NUANCE] with_ties = FALSE IS CRITICAL! If a patient has two matching codes
+    # logged on the same date, default with_ties = TRUE keeps BOTH rows—silently
+    # duplicating that patient when you left_join() later!
+    slice_min(condition_start_datetime, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    # [TIP] transmute() = mutate() + select() combined (keeps ONLY new columns).
+    # [TIP] 1L stores an integer (4 bytes) instead of a double (8 bytes), saving RAM.
+    #
+    # [LLM STRATEGY] NEW CONSTRUCT ALERT -> !!flag_name := 1L ("tidy evaluation"):
+    #   - !! ("bang-bang") injects the string inside flag_name as a column name.
+    #   - := (the "walrus operator") is required whenever the left side uses !!.
+    #   Don't memorize this! Just recognize what it does, and ask an LLM
+    #   ("How do I pass a string as a column name in dplyr::mutate()?") when needed.
+    transmute(
+      person_id,
+      !!flag_name := 1L,
+      !!date_col  := as.Date(condition_start_datetime)
+    )
+}
+
+#' Extract a binary flag for the earliest exposure to a medication class
+extract_first_drug <- function(df, pattern, flag_name) {
+  df %>%
+    filter(str_detect(standard_concept_name, pattern)) %>%
+    group_by(person_id) %>%
+    slice_min(drug_exposure_start_datetime, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    transmute(
+      person_id,
+      !!flag_name := 1L
+    )
+}
+
+# >>> [CODE NOTEBOOK #3: Regex Drug Classifier with case_when()] <<<
+#' Classify Gender-Affirming Hormone Therapy (GAHT) & related medications
+classify_gaht_drug <- function(drug_name) {
+  # [LLM STRATEGY] REGEX IS A TEXTBOOK LLM USE CASE:
+  # Never hand-type giant regex strings from memory. Instead:
+  #   1. Curate your clinical drug list yourself (domain expertise!).
+  #   2. Ask an LLM to compile it into a case-insensitive R regex ((?i)).
+  #   3. ALWAYS test the returned regex on 5-10 real rows from your data!
+  p_serm       <- "(?i)(raloxifene|evista|tamoxifen|nolvadex|soltamox|toremifene|fareston|bazedoxifene|duavee)"
+  p_estrogen   <- "(?i)(estradiol|estrace|climara|vivelle|alora|minivelle|menostar|divigel|estrogel|elestrin|evamist|delestrogen|depo-estradiol|progynova|premarin|cenestin|enjuvia|menest|estropipate|ogen|ortho-est|ethinyl estradiol|estiol|estrone|femtrace|gynodiol|innofem|zumenon|elleste|femseven|dermestril|aerodiol|lenzetto|quinestrol|chlorotrianisene|methallenestril|diethylstilbestrol|dienestrol|syntestrin)"
+  p_gnrh       <- "(?i)(leuprolide|lupron|eligard|fensolvi|viadur|goserelin|zoladex|triptorelin|trelstar|decapeptyl|gonapeptyl|histrelin|supprelin|vantas|nafarelin|synarel|buserelin|suprefact|degarelix|firmagon|relugolix|orgovyx|ganirelix|cetrorelix|cetrotide)"
+  p_spiro      <- "(?i)(spironolactone|aldactone|carospir)"
+  p_antiandrog <- "(?i)(bicalutamide|casodex|androcur|flutamide|eulexin|nilutamide|nilandron|enzalutamide|xtandi|apalutamide|erleada|darolutamide|nubeqa|abiraterone|zytiga|ketoconazole|nizoral|cimetidine|tagamet)"
+  p_5ari       <- "(?i)(finasteride|propecia|proscar|dutasteride|avodart|jalyn)"
+  p_proges     <- "(?i)(progesterone|prometrium|crinone|endometrin|cyclogest|utrogestan|medroxyprogesterone|provera|depo-provera|norethindrone|aygestin|camila|errin|heather|jencycla|megestrol|megace|hydroxyprogesterone|makena|dydrogesterone|duphaston|drospirenone|slynd|dienogest|visanne|nomegestrol|nestorone|segesterone|levonorgestrel)"
+  p_lactation  <- "(?i)(domperidone|motilium|metoclopramide|reglan)"
+  p_hair       <- "(?i)(minoxidil|rogaine|loniten|eflornithine|vaniqa)"
+  p_herbal     <- "(?i)(pueraria mirifica|saw palmetto|serenoa repens|spearmint|phytoestrogen|bovine ovary|raw ovarian|glandular|black cohosh)"
+  
+  # [NUANCE] case_when() evaluates rules TOP-TO-BOTTOM and stops at the FIRST match!
+  # Always put narrower/higher-priority classes above broader ones (e.g., p_serm
+  # before p_estrogen so combination drugs like Duavee match SERM first).
+  # The final TRUE ~ "none" acts as the catch-all "else" branch.
+  case_when(
+    str_detect(drug_name, p_serm)       ~ "serm",
+    str_detect(drug_name, p_estrogen)   ~ "estrogen",
+    str_detect(drug_name, p_gnrh)       ~ "gnrhmodulator",
+    str_detect(drug_name, p_spiro)      ~ "spiro",
+    str_detect(drug_name, p_antiandrog) ~ "antiandrogen",
+    str_detect(drug_name, p_5ari)       ~ "dht",
+    str_detect(drug_name, p_proges)     ~ "proges",
+    str_detect(drug_name, p_lactation)  ~ "lactation",
+    str_detect(drug_name, p_hair)       ~ "hair",
+    str_detect(drug_name, p_herbal)     ~ "supplement",
+    TRUE                                ~ "none"
+  )
+}
+
+#' Age-specific upper limits of normal for PSA (Oesterling criteria)
+get_psa_limit <- function(age) {
+  case_when(
+    age < 50             ~ 2.5,
+    age >= 50 & age < 60 ~ 3.5,
+    age >= 60 & age < 70 ~ 4.5,
+    TRUE                 ~ 6.5
+  )
+}
+```
+
+> **What This Chunk Does:** Defines 5 reusable "toolbox" functions before touching a single data file—one to pull CSVs from cloud storage, two to collapse longitudinal condition/drug records to first occurrence per patient, one to classify hormone medications via regex, and one to assign Oesterling age-specific PSA thresholds.
+>
+> **Expected Output:** Nothing prints to the console or knitted document—defining a function only registers it in memory. In your R Environment pane under **Functions**, you should now see 5 new functions ready to call: `load_bucket_csv`, `extract_first_condition`, `extract_first_drug`, `classify_gaht_drug`, and `get_psa_limit`.
+
+---
+
+# 3. Load & Clean Clinical Domains
+
+EHR data arrives as separate "domain" tables (conditions, medications, labs, procedures, surveys), each with **many rows per patient**. In Section 3, we clean each domain independently and collapse it down before attempting any master merge.
+
+## 3A. Conditions (Urologic Symptoms & Stricture)
+
+```{r domain-conditions}
+condition <- load_bucket_csv("walton_condition2.csv", lower_concept = TRUE)
+
+# Look how our helper shrinks ~70 lines of copy-pasted code into 6 clean lines:
+stricture    <- extract_first_condition(condition, "stricture", "stricture")
+uti          <- extract_first_condition(condition, "infection", "uti")
+dysuria      <- extract_first_condition(condition, "dysuria", "dysuria")
+hematuria    <- extract_first_condition(condition, "hematuria|genitourinary tract hemorrhage", "hematuria")
+erectile     <- extract_first_condition(condition, "erectile", "erectile")
+incontinence <- extract_first_condition(condition, "incontinence", "incontinence")
+
+# [TIP] Use %in% instead of str_detect() when you want EXACT string matches.
+# Searching for "bleeding" with str_detect() would grab "GI bleeding" too!
+bleed <- condition %>%
+  filter(standard_concept_name %in% c("bleeding", "bleeding skin", "postcoital bleeding")) %>%
+  group_by(person_id) %>%
+  slice_min(condition_start_datetime, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  transmute(person_id, bleed = 1L, date_bleed = as.Date(condition_start_datetime))
+
+# [PROJECT TIDBIT] Raw EHR tables can hold millions of rows. Call rm() once you
+# extract what you need so your cloud VM doesn't crash from low RAM.
+rm(condition)
+```
+
+> **What This Chunk Does:** Downloads the raw conditions file, extracts the earliest diagnosis date for 7 urologic conditions (`stricture` for the primary cohort plus 6 auxiliary symptom tables for secondary analyses), and removes the giant raw `condition` table from RAM.
+>
+> **Expected Output:** Silent execution (no printed tables). Creates 7 compact data frames (`stricture`, `uti`, `dysuria`, `hematuria`, `erectile`, `incontinence`, `bleed`), each with **strictly 1 row per affected `person_id`** and 3 columns: `person_id`, a `1L` integer flag (e.g., `stricture`), and a `Date` column (e.g., `date_stricture`).
+
+## 3B. Medications (BPH, Anticoagulants, & GAHT)
+
+```{r domain-drugs-gaht}
+drug <- load_bucket_csv("walton_drug2.csv", lower_concept = TRUE)
+
+# Urologic and anticoagulant flags
+alpha     <- extract_first_drug(drug, "osin", "alpha")
+tadalafil <- extract_first_drug(drug, "alafil", "tadalafil")
+reductase <- extract_first_drug(drug, "teride", "reductase")
+thinner   <- extract_first_drug(drug, "rivaroxaban|dabigatran|apixaban|edoxaban|warfarin", "thinner")
+
+# >>> [CODE NOTEBOOK #4: Long-to-Wide Multi-Column Event Pivot] <<<
+# Goal: Convert "long" prescriptions (many rows per person) into "wide" format
+# (1 row per person, with BOTH a 0/1 flag AND an earliest date for each drug class).
+#
+# [LLM STRATEGY] PIVOTING TIP: pivot_wider() gets tricky when pivoting two value
+# columns at once. Sketch a tiny 3-row "before" and "after" table on paper—if you
+# prompt an LLM, paste that 3-row toy example so it nails the column names!
+gaht_wide <- drug %>%
+  transmute(
+    person_id,
+    drug_class = classify_gaht_drug(standard_concept_name),
+    drug_date  = as.Date(drug_exposure_start_datetime)
+  ) %>%
+  filter(drug_class != "none") %>%
+  # [NUANCE] Always compute min(drug_date) BEFORE collapsing rows! Taking
+  # row_number() == 1 on unsorted rows grabs an arbitrary date, not the first.
+  group_by(person_id, drug_class) %>%
+  summarise(
+    first_date = min(drug_date, na.rm = TRUE),
+    taken      = 1L,
+    .groups    = "drop"  # [TIP] Always drop grouping after summarise()!
+  ) %>%
+  pivot_wider(
+    names_from  = drug_class,
+    values_from = c(taken, first_date),
+    # [TIP] A named list in values_fill fills missing 'taken' flags with 0
+    # while keeping missing dates as NA (never put a fake 0 in a date column!).
+    values_fill = list(taken = 0L)
+  ) %>%
+  # [TIP] rename_with() batch-renames columns. The regex ^ means "start of name".
+  rename_with(~ str_remove(.x, "^taken_"), starts_with("taken_")) %>%
+  rename_with(~ paste0(str_remove(.x, "^first_date_"), "_date"), starts_with("first_date_"))
+
+# Defensive check: guarantee core GAHT columns exist even in small test datasets
+for (col in c("estrogen", "proges", "spiro", "antiandrogen", "gnrhmodulator", "dht", "serm")) {
+  if (!col %in% names(gaht_wide)) gaht_wide[[col]] <- 0L
+}
+for (dcol in c("estrogen_date", "proges_date")) {
+  if (!dcol %in% names(gaht_wide)) gaht_wide[[dcol]] <- as.Date(NA)
+}
+
+# [TIP] Use vectorized pmin() ("parallel minimum") across two columns instead of
+# rowwise() %>% mutate(min(...)). pmin() is ~100x faster on large cohorts AND
+# returns NA cleanly when both dates are NA (whereas min(..., na.rm = TRUE)
+# returns Inf and spams warnings!).
+gaht_wide <- gaht_wide %>%
+  mutate(gaht_date = pmin(estrogen_date, proges_date, na.rm = TRUE))
+
+rm(drug)
+```
+
+> **What This Chunk Does:** Extracts 4 urologic/anticoagulant binary indicators (`alpha`, `tadalafil`, `reductase`, `thinner`), then maps every prescription through `classify_gaht_drug()`, finds each patient's earliest exposure date per hormone class, pivots the long prescription log into a wide 1-row-per-patient table (`gaht_wide`), and calculates `gaht_date` (earliest estrogen or progesterone date).
+>
+> **Expected Output:** Silent execution. Creates 4 two-column flag tables (`person_id`, flag) plus `gaht_wide`—a wide patient-level tibble containing `person_id`, binary `0/1` columns (`estrogen`, `proges`, `spiro`, `antiandrogen`, `gnrhmodulator`, `dht`, `serm`, etc.), paired date columns (`estrogen_date`, `proges_date`, ...), and `gaht_date`. Notice missing binary indicators are `0` while unexposed dates remain `NA`.
+
+## 3C. Laboratory Measurements (PSA, Testosterone & BMI)
+
+```{r domain-labs}
+measurement <- load_bucket_csv("walton_measurement2.csv", lower_concept = TRUE)
+
+psa_total_concepts <- c(
+  "total prostate specific antigen level",
+  "prostate specific ag [mass/volume] in serum or plasma",
+  "prostate specific antigen measurement",
+  "prostate specific ag [mass/volume] in serum or plasma by detection limit <= 0.01 ng/ml",
+  "prostate specific ag [units/volume] in serum or plasma",
+  "prostate specific ag [mass/volume] in serum or plasma by immunoassay",
+  "prostate specific ag panel - serum or plasma",
+  "psa (prostatic specific antigen) lab value",
+  "quantitative measurement of mass concentration of prostate specific antigen in serum or plasma",
+  "psa (prostate-specific antigen) level",
+  "measurement of prostate specific antigen using ultrasensitive assay",
+  "prostate specific ag [presence] in tissue by immune stain"
+)
+
+psa_free_concepts <- c(
+  "prostate specific ag free [mass/volume] in serum or plasma",
+  "free prostate specific antigen level",
+  "prostate specific ag free [units/volume] in serum or plasma",
+  "prostate specific ag free [mass/volume] in serum or plasma by immunoassay"
+)
+
+# >>> [CODE NOTEBOOK #5: Lab Unit Harmonization Helper] <<<
+# [NUANCE] Multi-hospital EHR data mixes lab units (ng/mL, pg/mL, ug/L, mg/dL).
+# NEVER average raw lab values without inspecting unit_source_value first!
+standardize_psa_units <- function(val, unit_str) {
+  # [TIP] trimws() strips invisible leading/trailing spaces (" ng/mL " -> "ng/ml")
+  u <- tolower(trimws(unit_str))
+  case_when(
+    u %in% c("ng/ml", "ug/l") ~ val,           # 1:1 equivalent to ng/mL
+    u == "pg/ml"              ~ val / 1000,    # pg/mL -> ng/mL
+    u == "mg/dl"              ~ val * 10000,   # mg/dL -> ng/mL
+    TRUE                      ~ val            # Retain raw if unit is missing/unmapped
+  )
+}
+
+invalid_psa_units <- c("118582008", "3314211000001106", "%")
+
+psa_total <- measurement %>%
+  filter(
+    standard_concept_name %in% psa_total_concepts,
+    !is.na(value_as_number),
+    # [NUANCE] CLASSIC R TRAP: Never write `unit_source_value != "%"` when a column
+    # can contain NAs! In R, `NA != "%"` evaluates to NA, silently DROPPING all
+    # rows with missing units. By contrast, `!(NA %in% c("%"))` returns TRUE,
+    # safely retaining valid lab numbers whose unit label wasn't populated.
+    !(unit_source_value %in% invalid_psa_units)
+  ) %>%
+  transmute(
+    person_id,
+    measurement_date = as.Date(measurement_datetime),
+    psa = standardize_psa_units(value_as_number, unit_source_value)
+  ) %>%
+  # [PROJECT TIDBIT] Always apply clinically plausible bounds to catch EHR typos
+  # (like negative lab values or missing decimals such as PSA = 99999).
+  filter(psa >= 0, psa <= 5000)
+
+# Auxiliary free PSA table (ready for free-to-total PSA ratio analyses)
+psa_free <- measurement %>%
+  filter(
+    standard_concept_name %in% psa_free_concepts,
+    !is.na(value_as_number),
+    !(unit_source_value %in% c(invalid_psa_units, "ng/mg"))
+  ) %>%
+  transmute(
+    person_id,
+    measurement_date = as.Date(measurement_datetime),
+    fpsa = standardize_psa_units(value_as_number, unit_source_value)
+  )
+
+# Total Testosterone harmonized to ng/dL
+testosterone <- measurement %>%
+  filter(
+    str_detect(standard_concept_name, "testo"),
+    !str_detect(standard_concept_name, "free|dihy|unb|gonad|epi"),
+    # [TIP] coalesce(col, "") turns NAs into empty strings on the fly so
+    # !str_detect() won't return NA and accidentally drop valid testosterone rows.
+    !str_detect(coalesce(unit_concept_name, ""), "%"),
+    !is.na(value_as_number)
+  ) %>%
+  transmute(
+    person_id,
+    measurement_date = as.Date(measurement_datetime),
+    test = case_when(
+      unit_concept_name == "nanogram per milliliter" ~ value_as_number * 100,
+      unit_concept_name == "picogram per milliliter" ~ value_as_number * 0.1,
+      unit_concept_name == "microgram per deciliter" ~ value_as_number * 1000,
+      unit_concept_name == "gram per deciliter"      ~ value_as_number * 1e9,
+      unit_concept_name == "nanomole per liter"      ~ value_as_number * 28.842, # Molar -> ng/dL
+      TRUE                                           ~ value_as_number
+    )
+  ) %>%
+  filter(test >= 0, test < 50000)
+
+# Raw BMI measurements (matched closest to age 40 after birth dates load in Sec 4)
+bmi_raw <- measurement %>%
+  filter(str_detect(standard_concept_name, "bmi|body mass")) %>%
+  transmute(
+    person_id,
+    measurement_date = as.Date(measurement_datetime),
+    bmi = value_as_number
+  ) %>%
+  filter(bmi > 0, bmi < 1000)
+
+rm(measurement)
+```
+
+> **What This Chunk Does:** Splits the raw multi-lab `measurement` table into 4 clean, longitudinal lab tables—converting mixed PSA units to **ng/mL**, mixed testosterone units (including molar `nmol/L`) to **ng/dL**, filtering physiologically impossible outliers, and preserving rows whose unit field was blank.
+>
+> **Expected Output:** Silent execution. Creates 4 **longitudinal** (multi-row-per-patient) data frames—`psa_total`, `psa_free`, `testosterone`, and `bmi_raw`—each with 3 clean columns (`person_id`, `measurement_date`, and the harmonized numeric lab value). These stay longitudinal for now because Section 5 needs every repeated measurement over time.
+
+## 3D. Prostate Cancer Diagnosis & Recurrence
+
+```{r domain-pca}
+pca_cond <- load_bucket_csv("pca_redo_1.csv", lower_concept = TRUE)
+pca_obs  <- load_bucket_csv("pca_redo_2.csv", lower_concept = TRUE) %>%
+  mutate(source_concept_name = tolower(source_concept_name)) %>%
+  filter(
+    str_detect(source_concept_name, "prostate"),
+    !str_detect(source_concept_name, "obstruct|erectile|hemorr")
+  ) %>%
+  transmute(
+    person_id,
+    standard_concept_name,
+    condition_start_datetime = observation_datetime
+  )
+
+# [TIP] Always prefer dplyr::bind_rows() over base rbind(). bind_rows() matches
+# columns by NAME (not position) and fills missing columns with NA instead of crashing.
+pca_all <- bind_rows(
+  pca_cond %>% select(person_id, standard_concept_name, condition_start_datetime),
+  pca_obs
+) %>%
+  filter(
+    str_detect(standard_concept_name, "prostate"),
+    !str_detect(standard_concept_name, "obstruct|erectile|hemorr")
+  ) %>%
+  transmute(
+    person_id,
+    prostateca_date = as.Date(condition_start_datetime),
+    pca = if_else(
+      str_detect(standard_concept_name, "metast|recurrent|secondary|sensitive"),
+      "met", "localized"
+    )
+  ) %>%
+  arrange(person_id, prostateca_date)
+
+# Earliest prostate cancer diagnosis per patient
+prostateca_initial <- pca_all %>%
+  group_by(person_id) %>%
+  slice_head(n = 1) %>%
+  ungroup()
+
+# [NUANCE] Distinguish de novo metastatic disease (row 1 is already "met") from
+# later progression/recurrence ("met" appearing on a subsequent visit, row_idx > 1).
+prostateca_recurrent <- pca_all %>%
+  group_by(person_id) %>%
+  mutate(row_idx = row_number()) %>%
+  filter(pca == "met", row_idx > 1) %>%
+  slice_head(n = 1) %>%
+  ungroup() %>%
+  transmute(
+    person_id,
+    recurrent_pca = 1L,
+    recurrentprostateca_date = prostateca_date
+  )
+
+rm(pca_cond, pca_obs, pca_all)
+```
+
+> **What This Chunk Does:** Combines prostate cancer records from both the EHR condition table and observation table, excludes non-cancer prostate symptoms (obstruction, ED, hemorrhage), classifies each record as `"localized"` vs. `"met"`, and separates each patient's **initial diagnosis** from **subsequent recurrence/metastatic progression**.
+>
+> **Expected Output:** Silent execution. Creates two 1-row-per-patient tables: `prostateca_initial` (`person_id`, `prostateca_date`, `pca` with values `"localized"` or `"met"`) and `prostateca_recurrent` (`person_id`, `recurrent_pca = 1L`, `recurrentprostateca_date`).
+
+## 3E. Mortality, Procedures, Surveys & ZIP-Level Socioeconomics
+
+```{r domain-aux-surveys}
+dead <- load_bucket_csv("mortality_data.csv") %>%
+  transmute(person_id, death_date = as.Date(death_date), dead = 1L)
+
+procedure_main <- load_bucket_csv("walton_procedure2.csv", lower_concept = TRUE)
+urethral_surgery <- procedure_main %>%
+  filter(
+    str_detect(standard_concept_name, "urethr"),
+    !str_detect(standard_concept_name, "prost|biopsy")
+  ) %>%
+  group_by(person_id) %>%
+  slice_min(procedure_datetime, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  transmute(person_id, surg_date = as.Date(procedure_datetime), surg = 1L)
+rm(procedure_main)
+
+# [TIP] When you only need a 0/1 flag (no date), distinct(person_id) is much
+# faster and cleaner than group_by() %>% filter(row_number() == 1).
+orchi <- load_bucket_csv("orchiectomy_cohort_index.csv") %>%
+  filter(index_laterality != "Unilateral") %>%
+  distinct(person_id) %>%
+  mutate(orchi = 1L)
+
+endo_flag <- load_bucket_csv("walton_endo.csv", lower_concept = TRUE) %>%
+  distinct(person_id) %>%
+  mutate(endo = 1L)
+
+obs_util <- load_bucket_csv("walton_observation3.csv", lower_concept = TRUE) %>%
+  transmute(person_id, event_date = as.Date(observation_datetime), standard_concept_name)
+
+proc_util <- load_bucket_csv("walton_procedure3.csv", lower_concept = TRUE) %>%
+  transmute(person_id, event_date = as.Date(procedure_datetime), standard_concept_name)
+
+# [TIP] Build long regexes as a readable vector + paste(..., collapse = "|").
+# Note \\b (word boundary) around "ffs" so it won't falsely match "staffs", and
+# \\s* to allow zero or more spaces between multi-word procedure names.
+tf_surgery_regex <- paste(
+  c(
+    "vaginoplasty", "vulvoplasty", "clitoroplasty", "labiaplasty",
+    "penile\\s*inversion", "colo\\s*vaginoplasty", "intestinal\\s*vaginoplasty", "neovagina",
+    "breast\\s*augmentation", "augmentation\\s*mamma?plasty", "breast\\s*implant",
+    "insertion\\s*of\\s*breast\\s*prosthesis",
+    "facial\\s*feminization", "\\bffs\\b", "chondrolaryngoplasty", "tracheal\\s*shave",
+    "thyroid\\s*cartilage\\s*reduction", "laryngeal\\s*prominence\\s*reduction",
+    "adam'?s\\s*apple\\s*reduction", "frontal\\s*bossing\\s*reduction",
+    "cranioplasty", "mandible\\s*contouring", "jaw\\s*reduction",
+    "glottoplasty", "voice\\s*feminization", "vocal\\s*fold\\s*shortening",
+    "cricothyroid\\s*approximation", "feminization\\s*laryngoplasty"
+  ),
+  collapse = "|"
+)
+
+affirming_surg <- proc_util %>%
+  filter(str_detect(standard_concept_name, regex(tf_surgery_regex, ignore_case = TRUE))) %>%
+  distinct(person_id) %>%
+  mutate(affirmingsurg = 1L)
+
+# Surveys & 3-digit ZIP socioeconomics
+survey            <- load_bucket_csv("wsurvey.csv")
+survey_basics     <- load_bucket_csv("wsurvey_basics.csv")
+survey_extended   <- load_bucket_csv("wsurvey_extended.csv")
+survey_healthcare <- load_bucket_csv("wsurvey_healthcare.csv")
+
+# [TIP] any_of() inside select() safely drops columns if present without crashing
+# if a column was already removed in a newer dataset export.
+zip_ses <- load_bucket_csv("walton_zip2.csv") %>%
+  select(-any_of(c("zip_code", "american_community_survey_year")))
+```
+
+> **What This Chunk Does:** Loads mortality records, urethral procedures (for exclusion criteria), bilateral orchiectomy, endocrine care, gender-affirming surgeries (via a multi-pattern regex), raw diagnostic utilization logs (`obs_util`, `proc_util` kept longitudinal for Section 6), 4 All of Us SDoH/healthcare barrier surveys, and 3-digit ZIP socioeconomic indices.
+>
+> **Expected Output:** Silent execution. Adds compact 1-row-per-patient flag tables (`dead`, `urethral_surgery`, `orchi`, `endo_flag`, `affirming_surg`), 5 survey/SES tables, and 2 longitudinal event tables (`obs_util`, `proc_util`) to your environment.
+
+---
+
+# 4. Define Study Population (Demographics, Gender & Baseline BMI)
+
+```{r population-backbone}
+# [STRUCTURE] Build ONE authoritative "backbone" table (person_clean) with
+# strictly 1 row per unique person_id. Every downstream left_join() attaches
+# features onto this backbone.
+#
+# [NUANCE] COHORT DUPLICATION TRAP:
+# Never split a demographic table into two filtered subsets (e.g., person_trans
+# and person_male) and rbind() them back together! Any overlap in your filter
+# rules silently duplicates participants—inflating N and corrupting p-values.
+# Instead, assign mutually exclusive groups inside ONE case_when() pipeline.
+
+person_raw <- load_bucket_csv("walton_person2.csv")
+
+person_clean <- person_raw %>%
+  mutate(
+    date_of_birth = as.Date(date_of_birth),
+    sex = case_when(
+      sex_at_birth == "Male"   ~ "M",
+      sex_at_birth == "Female" ~ "F",
+      # [TIP] Always use typed NAs (NA_character_, NA_real_) in case_when()
+      TRUE                     ~ NA_character_
+    ),
+    race = case_when(
+      race == "Black or African American"                ~ "Black",
+      race == "More than one population"                 ~ "Multiracial",
+      race %in% c("None of these", "None Indicated")     ~ "Other",
+      race %in% c("PMI: Skip", "I prefer not to answer") ~ NA_character_,
+      TRUE                                               ~ race
+    ),
+    ethnicity = case_when(
+      ethnicity == "Hispanic or Latino" ~ "hispanic",
+      ethnicity %in% c(
+        "Not Hispanic or Latino",
+        "What Race Ethnicity: Race Ethnicity None Of These"
+      ) ~ "not",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  # Retain individuals assigned male at birth (AMAB)
+  filter(sex == "M" | (!is.na(sex) & sex != "F")) %>%
+  mutate(
+    gender_group = case_when(
+      person_id %in% MANUAL_TRANS_IDS ~ "trans",
+      gender %in% c(
+        "PMI: Skip", "I prefer not to answer",
+        "Not man only, not woman only, prefer not to answer, or skipped"
+      ) ~ NA_character_,
+      gender == "Male" ~ "male",
+      !is.na(gender)   ~ "trans",
+      sex == "M"       ~ "male",
+      TRUE             ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(gender_group)) %>%
+  distinct(person_id, .keep_all = TRUE) %>%
+  select(-sex_at_birth, -self_reported_category, -sex, -gender) %>%
+  rename(gender = gender_group)
+
+# [PROJECT TIDBIT] Defensive Programming Assertion:
+# stopifnot() halts the script immediately if your backbone ever contains
+# duplicate patients—catching bugs in 1 second instead of after peer review!
+stopifnot(nrow(person_clean) == n_distinct(person_clean$person_id))
+
+# Baseline BMI closest to age 40 (within the 40-69 screening window)
+# [TIP] inner_join() keeps only patients present in BOTH tables, dropping
+# irrelevant BMI rows before computing ages.
+bmi_baseline <- person_clean %>%
+  select(person_id, date_of_birth) %>%
+  inner_join(bmi_raw, by = "person_id") %>%
+  mutate(
+    age_at_bmi   = as.numeric(measurement_date - date_of_birth) / 365.25,
+    diff_from_40 = abs(age_at_bmi - 40)
+  ) %>%
+  filter(age_at_bmi >= 40, age_at_bmi <= 69) %>%
+  group_by(person_id) %>%
+  slice_min(diff_from_40, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(person_id, bmi)
+
+rm(person_raw, bmi_raw)
+```
+
+> **What This Chunk Does:** Cleans race, ethnicity, and sex-at-birth labels, filters to AMAB participants, assigns mutually exclusive `"male"` vs. `"trans"` gender labels in a single pass, verifies zero duplicate IDs via `stopifnot()`, and extracts each participant's single BMI measurement closest to age 40.
+>
+> **Expected Output:** Silent execution if the uniqueness assertion passes (if duplicates ever crept in, R immediately stops with an error). Produces `person_clean` (the 1-row-per-patient demographic backbone with `person_id`, `date_of_birth`, `race`, `ethnicity`, `gender`) and `bmi_baseline` (`person_id`, `bmi`).
+
+---
+
+# 5. Longitudinal Biomarker Metrics (PSA TTR, Rosendaal RLI & Testosterone)
+
+```{r longitudinal-biomarkers}
+# [STRUCTURE] Engineer longitudinal summaries (repeated labs over time) BEFORE
+# merging onto the 1-row-per-patient backbone.
+
+# >>> [CODE NOTEBOOK #6: Longitudinal Time-in-Target-Range (TTR & Rosendaal RLI)] <<<
+# [NUANCE] Traditional TTR treats each interval as a step function (if today's
+# lab is normal, 100% of days since the prior lab count as "in range").
+# Rosendaal Linear Interpolation (RLI) draws a straight line between consecutive
+# labs to estimate the exact geometric fraction of days spent below threshold.
+calculate_psa_metrics <- function(df) {
+  df %>%
+    mutate(
+      age_at_test = as.numeric(measurement_date - date_of_birth) / 365.25,
+      psa_limit   = get_psa_limit(age_at_test)
+    ) %>%
+    group_by(person_id) %>%
+    # [TIP] BIG dplyr GOTCHA: arrange() IGNORES group_by() unless you pass
+    # .by_group = TRUE (or explicitly sort by person_id, measurement_date).
+    arrange(measurement_date, .by_group = TRUE) %>%
+    mutate(
+      # [TIP] lag() pulls the PREVIOUS row's value within each patient's timeline.
+      # For a patient's very first lab draw, lag() automatically returns NA.
+      lag_psa      = lag(psa),
+      lag_date     = lag(measurement_date),
+      is_in_range  = if_else(psa <= psa_limit, 1, 0),
+      lag_in_range = lag(is_in_range),
+      diff_days    = as.numeric(measurement_date - lag_date),
+      
+      # [NUANCE] Guard against 0/0 division when consecutive PSAs are identical
+      raw_fraction = if_else(
+        psa == lag_psa, NA_real_,
+        abs(psa_limit - lag_psa) / abs(psa - lag_psa)
+      ),
+      rli_fraction = case_when(
+        is.na(lag_psa) | is.na(diff_days)     ~ NA_real_,          # First lab (no interval)
+        is_in_range == 1 & lag_in_range == 1  ~ 1,                 # Stayed normal (100%)
+        is_in_range == 0 & lag_in_range == 0  ~ 0,                 # Stayed elevated (0%)
+        lag_in_range == 0 & is_in_range == 1  ~ 1 - raw_fraction,  # Improved into range
+        lag_in_range == 1 & is_in_range == 0  ~ raw_fraction       # Worsened out of range
+      )
+    ) %>%
+    summarise(
+      first_psa_date       = first(measurement_date),
+      age_at_first_psa     = first(age_at_test),
+      baseline_psa_initial = first(psa),
+      psa_average          = mean(psa, na.rm = TRUE),
+      
+      # [TIP] Wrapping multi-line logic inside { ... } inside summarise() lets
+      # you run custom per-patient rules without writing a separate function.
+      baseline_psa_atdiagnosis = {
+        diag_date <- first(prostateca_date)
+        if (is.na(diag_date)) {
+          NA_real_
+        } else {
+          last_gap <- as.numeric(diag_date - last(measurement_date))
+          # Accept last pre-diagnosis PSA only if drawn within 1 year of diagnosis
+          if (!is.na(last_gap) && last_gap <= 365) last(psa) else NA_real_
+        }
+      },
+      
+      # [NUANCE] Patients with only 1 PSA have 0 follow-up days (0/0 = NaN).
+      # Guard with sum(diff_days) > 0 so single-lab patients cleanly get NA.
+      psa_tradttr = if_else(
+        sum(diff_days, na.rm = TRUE) > 0,
+        sum(is_in_range * diff_days, na.rm = TRUE) / sum(diff_days, na.rm = TRUE),
+        NA_real_
+      ),
+      psa_rli = if_else(
+        sum(diff_days, na.rm = TRUE) > 0,
+        sum(rli_fraction * diff_days, na.rm = TRUE) / sum(diff_days, na.rm = TRUE),
+        NA_real_
+      ),
+      .groups = "drop"
+    )
+}
+
+# [NUANCE] Pre-Diagnosis Censoring: Exclude PSAs drawn ON or AFTER prostate
+# cancer diagnosis so post-treatment surveillance labs (e.g., undetectable PSA
+# after prostatectomy/ADT) never contaminate baseline screening statistics.
+psa_pre_dx <- person_clean %>%
+  select(person_id, date_of_birth, gender) %>%
+  inner_join(psa_total, by = "person_id") %>%
+  left_join(prostateca_initial %>% select(person_id, prostateca_date), by = "person_id") %>%
+  left_join(gaht_wide %>% select(person_id, gaht_date), by = "person_id") %>%
+  filter(is.na(prostateca_date) | measurement_date < prostateca_date)
+
+psa_summary_all <- calculate_psa_metrics(psa_pre_dx)
+
+# [NUANCE] Post-GAHT Sensitivity Subset: For transfeminine patients, restricting
+# to PSAs drawn strictly AFTER hormone start measures true GAHT-suppressed PSA.
+psa_summary_post_gaht <- psa_pre_dx %>%
+  filter(gender == "trans", is.na(gaht_date) | measurement_date > gaht_date) %>%
+  calculate_psa_metrics() %>%
+  select(
+    person_id,
+    baseline_psa_initial_after     = baseline_psa_initial,
+    baseline_psa_atdiagnosis_after = baseline_psa_atdiagnosis
+  )
+
+# Earliest pre-diagnosis Testosterone (overall & post-GAHT for transfeminine)
+testo_pre_dx <- testosterone %>%
+  inner_join(person_clean %>% select(person_id, gender), by = "person_id") %>%
+  left_join(prostateca_initial %>% select(person_id, prostateca_date), by = "person_id") %>%
+  left_join(gaht_wide %>% select(person_id, gaht_date), by = "person_id") %>%
+  filter(is.na(prostateca_date) | measurement_date < prostateca_date)
+
+testo_baseline <- testo_pre_dx %>%
+  group_by(person_id) %>%
+  slice_min(measurement_date, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(person_id, test)
+
+testo_post_gaht <- testo_pre_dx %>%
+  filter(gender == "trans", is.na(gaht_date) | measurement_date > gaht_date) %>%
+  group_by(person_id) %>%
+  slice_min(measurement_date, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(person_id, test_after = test)
+```
+
+> **What This Chunk Does:** Computes patient-level longitudinal PSA summaries (first screening date, age at first PSA, initial PSA, pre-diagnosis PSA within 1 year of cancer diagnosis, average PSA, Traditional TTR, and Rosendaal RLI) using only pre-diagnosis labs. It also computes post-GAHT PSA and earliest testosterone baselines for transfeminine hormone-suppression analyses.
+>
+> **Expected Output:** Silent execution. Creates 4 patient-level summary tibbles: `psa_summary_all` (8 columns, with `psa_tradttr` and `psa_rli` ranging between `0` and `1`, or `NA` for patients with only 1 PSA draw), `psa_summary_post_gaht` (3 columns), `testo_baseline` (`person_id`, `test`), and `testo_post_gaht` (`person_id`, `test_after`).
+
+---
+
+# 6. AUA 2023 Diagnostic Follow-Up Compliance
+
+```{r aua-compliance}
+# [STRUCTURE] Translating clinical guidelines into code requires explicit rules:
+#   Trigger: Pre-diagnosis PSA >= 4.0 ng/mL (includes day of diagnosis <=)
+#   Step 1:  Confirmatory repeat PSA within 182 days (~6 months)
+#   Step 2:  Diagnostic workup (Prostate MRI, Biopsy, or Surgery) within 365 days
+
+# >>> [CODE NOTEBOOK #7: Look-Forward Event Window Join] <<<
+diag_events <- bind_rows(proc_util, obs_util) %>%
+  # [TIP] semi_join(A, B) filters table A down to IDs present in B WITHOUT
+  # adding any columns from B—ideal for shrinking huge EHR event tables early!
+  semi_join(person_clean, by = "person_id") %>%
+  mutate(
+    action_type = case_when(
+      str_detect(standard_concept_name, "mri") &
+        str_detect(standard_concept_name, "prost|pelv") ~ "Imaging",
+      str_detect(standard_concept_name, "biopsy|\\bbx\\b") &
+        str_detect(standard_concept_name, "prost|pelv") ~ "Biopsy",
+      str_detect(standard_concept_name, "prostatect|radical.*prost|robotic.*prost") ~ "Surgery",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(action_type)) %>%
+  select(person_id, event_date, action_type)
+
+psa_compliance_draws <- psa_total %>%
+  semi_join(person_clean, by = "person_id") %>%
+  left_join(prostateca_initial %>% select(person_id, prostateca_date), by = "person_id") %>%
+  group_by(person_id) %>%
+  arrange(measurement_date, .by_group = TRUE) %>%
+  mutate(
+    is_pre_dx   = is.na(prostateca_date) | measurement_date <= prostateca_date,
+    is_elevated = is_pre_dx & psa >= 4.0,
+    
+    # [NUANCE] FAMOUS R LOOPING TRAP: Never write (i+1):n() without guarding
+    # `if (i == n())`! When i = 5 and n = 5, `6:5` in R counts BACKWARDS
+    # (c(6, 5)) instead of returning empty! Also prefer seq_len(n()) over 1:n(),
+    # and purrr::map_lgl() over sapply() so the output is guaranteed logical.
+    has_repeat_psa = map_lgl(seq_len(n()), function(i) {
+      if (!is_elevated[i]) return(NA)
+      if (i == n()) return(FALSE)
+      future_dates <- measurement_date[(i + 1):n()]
+      any(future_dates > measurement_date[i] & future_dates <= (measurement_date[i] + 182))
+    })
+  ) %>%
+  ungroup() %>%
+  # [NUANCE] Why relationship = "many-to-many" is intentional here:
+  # One patient can have 5 PSAs and 3 MRIs/biopsies (creating 15 pairings) so we
+  # can check if ANY event occurred within 365 days of EACH PSA draw.
+  # GOLDEN RULE: Immediately collapse a many-to-many join back down with
+  # group_by() %>% summarise() so you never double-count labs!
+  left_join(diag_events, by = "person_id", relationship = "many-to-many") %>%
+  mutate(
+    in_window     = is_elevated & !is.na(event_date) &
+                    event_date > measurement_date &
+                    event_date <= (measurement_date + 365),
+    valid_imaging = in_window & action_type == "Imaging",
+    valid_biopsy  = in_window & action_type == "Biopsy",
+    valid_surgery = in_window & action_type == "Surgery"
+  ) %>%
+  group_by(person_id, measurement_date) %>%
+  summarise(
+    psa            = first(psa),
+    is_elevated    = first(is_elevated),
+    has_repeat_psa = first(has_repeat_psa),
+    has_imaging    = any(valid_imaging, na.rm = TRUE),
+    has_biopsy     = any(valid_biopsy,  na.rm = TRUE),
+    has_surgery    = any(valid_surgery, na.rm = TRUE),
+    .groups        = "drop"
+  ) %>%
+  mutate(
+    has_diag_action = has_imaging | has_biopsy | has_surgery,
+    imaging_after   = as.integer(is_elevated & has_imaging),
+    biopsy_after    = as.integer(is_elevated & has_biopsy),
+    
+    # [NUANCE] Clinical Priority Order: Patients who went straight to MRI/biopsy
+    # after a high PSA are clinically compliant even without a repeat PSA—so
+    # compliant pathways MUST appear above failure pathways in case_when().
+    psa_compliance_status = case_when(
+      !is_elevated                                    ~ "None (Normal)",
+      imaging_after == 1                              ~ "Compliant (Imaging)",
+      biopsy_after  == 1                              ~ "Compliant (Biopsy)",
+      is_elevated & has_surgery                       ~ "Compliant (Surgery)",
+      is_elevated & !has_repeat_psa                   ~ "Screening (No Repeat PSA)",
+      is_elevated & has_repeat_psa & !has_diag_action ~ "Diagnostic Action (Missing)",
+      TRUE                                            ~ "Unknown"
+    ),
+    aua_compliant = as.integer(str_detect(psa_compliance_status, "Compliant|None"))
+  )
+
+# Roll draw-level compliance up to 1 summary row per patient
+patient_compliance <- psa_compliance_draws %>%
+  group_by(person_id) %>%
+  arrange(measurement_date, .by_group = TRUE) %>%
+  summarise(
+    n_triggers          = sum(is_elevated, na.rm = TRUE),
+    has_elevated_psa    = as.integer(any(is_elevated, na.rm = TRUE)),
+    date_first_elevated = if (any(is_elevated, na.rm = TRUE)) {
+      min(measurement_date[is_elevated], na.rm = TRUE)
+    } else {
+      as.Date(NA)
+    },
+    is_fully_compliant  = as.integer(all(aua_compliant == 1)),
+    first_issue         = {
+      issues <- psa_compliance_status[!str_detect(psa_compliance_status, "Compliant|None")]
+      if (length(issues) > 0) issues[1] else "Fully Compliant"
+    },
+    highest_non_compliance = case_when(
+      all(aua_compliant == 1)                                     ~ "Fully Compliant",
+      any(psa_compliance_status == "Diagnostic Action (Missing)") ~ "Diagnostic Action",
+      any(psa_compliance_status == "Screening (No Repeat PSA)")   ~ "Screening/Confirmation",
+      TRUE                                                        ~ "Other"
+    ),
+    diagnostic_missing          = as.integer(highest_non_compliance == "Diagnostic Action"),
+    repeat_psa                  = as.integer(highest_non_compliance == "Screening/Confirmation"),
+    imaging                     = as.integer(any(has_imaging, na.rm = TRUE)),
+    biopsy                      = as.integer(any(has_biopsy,  na.rm = TRUE)),
+    ever_imaging_after_elevated = as.integer(any(imaging_after == 1, na.rm = TRUE)),
+    ever_biopsy_after_elevated  = as.integer(any(biopsy_after  == 1, na.rm = TRUE)),
+    pct_time_compliant          = mean(aua_compliant, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+rm(obs_util, proc_util, diag_events, psa_compliance_draws)
+```
+
+> **What This Chunk Does:** Evaluates every single pre-diagnosis PSA draw against AUA 2023 follow-up criteria: checks whether elevated draws ($\ge 4.0$ ng/mL) received a confirmatory repeat PSA within 182 days or prostate MRI / biopsy / surgery within 365 days, then rolls those draw-level flags up to 1 summary row per patient.
+>
+> **Expected Output:** Silent execution. Produces `patient_compliance`—a 1-row-per-screened-patient tibble with 14 columns including `n_triggers`, `has_elevated_psa`, `date_first_elevated`, `is_fully_compliant`, `first_issue`, `highest_non_compliance`, `repeat_psa`, `imaging`, `biopsy`, and `pct_time_compliant` (0–100%).
+
+---
+
+# 7. Master Merge & Cohort Inclusion/Exclusion
+
+## 7A. Assemble Pre-Exclusion Master Table (`cohort_full`)
+
+```{r master-merge}
+# [STRUCTURE] Keep TWO separate master objects:
+#   1. cohort_full = All eligible AMAB participants BEFORE exclusion criteria
+#   2. combined    = Final analytic cohort AFTER exclusion criteria
+# Keeping both makes STROBE/CONSORT flow diagrams and sensitivity audits effortless.
+
+gaht_cols <- c("antiandrogen", "spiro", "gnrhmodulator", "proges", "estrogen", "dht", "serm")
+
+cohort_full <- person_clean %>%
+  left_join(bmi_baseline, by = "person_id") %>%
+  left_join(gaht_wide %>% select(-any_of(c("supplement", "supplement_date"))), by = "person_id") %>%
+  left_join(alpha,                 by = "person_id") %>%
+  left_join(reductase,             by = "person_id") %>%
+  left_join(tadalafil,             by = "person_id") %>%
+  left_join(stricture,             by = "person_id") %>%
+  left_join(urethral_surgery,      by = "person_id") %>%
+  left_join(orchi,                 by = "person_id") %>%
+  left_join(affirming_surg,        by = "person_id") %>%
+  left_join(endo_flag,             by = "person_id") %>%
+  left_join(prostateca_initial,    by = "person_id") %>%
+  left_join(prostateca_recurrent,  by = "person_id") %>%
+  left_join(psa_summary_all,       by = "person_id") %>%
+  left_join(psa_summary_post_gaht, by = "person_id") %>%
+  left_join(testo_baseline,        by = "person_id") %>%
+  left_join(testo_post_gaht,       by = "person_id") %>%
+  left_join(dead,                  by = "person_id") %>%
+  left_join(patient_compliance,    by = "person_id") %>%
+  left_join(survey_basics,         by = "person_id") %>%
+  left_join(survey,                by = "person_id") %>%
+  left_join(survey_extended,       by = "person_id") %>%
+  left_join(survey_healthcare,     by = "person_id") %>%
+  left_join(zip_ses,               by = "person_id") %>%
+  mutate(
+    # [NUANCE] Age Logic: Deceased patients stop aging at death_date; living
+    # patients are aged to STUDY_END_DATE. Divide by 365.25 for leap years.
+    age = if_else(
+      coalesce(dead, 0L) == 1L,
+      as.numeric(death_date - date_of_birth) / 365.25,
+      as.numeric(STUDY_END_DATE - date_of_birth) / 365.25
+    ),
+    
+    # [TIP] across() applies one transformation to dozens of columns cleanly.
+    # [NUANCE] Missing EHR codes mean "not recorded" (0), whereas missing survey
+    # answers mean "skipped/unknown" (must STAY NA). Never blindly turn all NAs to 0!
+    across(
+      any_of(c(
+        gaht_cols, "alpha", "reductase", "tadalafil", "orchi", "affirmingsurg",
+        "endo", "dead", "recurrent_pca", "has_elevated_psa", "repeat_psa",
+        "imaging", "biopsy", "ever_imaging_after_elevated", "ever_biopsy_after_elevated"
+      )),
+      ~ replace_na(.x, 0L)
+    ),
+    
+    # [NUANCE] Define GAHT as estrogen exposure in patients without prostate cancer
+    # (prevents misclassifying historical estrogen prostate-cancer therapy as GAHT).
+    gaht = as.integer(estrogen == 1L & is.na(pca)),
+    
+    pca                       = replace_na(pca, "none"),
+    recurrent_pca             = if_else(pca == "met" & recurrent_pca == 1L, 0L, recurrent_pca),
+    timeto_diagnosis          = as.numeric(prostateca_date - first_psa_date),
+    timeto_diagnosisscreening = timeto_diagnosis,
+    timeto_pca_elevated       = as.numeric(prostateca_date - date_first_elevated),
+    time_gaht_screening       = as.numeric(first_psa_date - estrogen_date),
+    
+    # Fallback post-GAHT lab values to overall baseline if no post-GAHT draw exists
+    test_after = if_else(gender == "trans" & is.na(test_after), test, test_after),
+    baseline_psa_initial_after = if_else(
+      gender == "trans" & is.na(baseline_psa_initial_after),
+      baseline_psa_initial, baseline_psa_initial_after
+    ),
+    baseline_psa_atdiagnosis_after = if_else(
+      gender == "trans" & is.na(baseline_psa_atdiagnosis_after),
+      baseline_psa_atdiagnosis, baseline_psa_atdiagnosis_after
+    ),
+    
+    # Clinical testosterone suppression threshold (< 50 ng/dL = castrate range)
+    test_cat       = case_when(test < 50 ~ "castrate", test >= 50 ~ "not castrate"),
+    test_cat_after = case_when(test_after < 50 ~ "castrate", test_after >= 50 ~ "not castrate"),
+    
+    across(
+      any_of(c("smoking", "hx_t2", "hx_chol", "hx_pvd", "hx_htn", "hx_cad")),
+      ~ if_else(.x > 0, 1L, as.integer(.x))
+    ),
+    
+    barrier_cost_cat      = case_when(barrier_cost > 2 ~ 1L, barrier_cost >= 0 ~ 0L),
+    barrier_delaycare_cat = case_when(barrier_delaycare > 1 ~ 1L, barrier_delaycare >= 0 ~ 0L),
+    
+    insurance_collapsed = case_when(
+      barrier_insurance %in% c("employer or union", "private", "purchased") ~ "Private",
+      barrier_insurance %in% c("medicare", "medi gap")                      ~ "Medicare",
+      barrier_insurance %in% c("medicaid", "schip", "state sponsored")      ~ "Medicaid/State",
+      barrier_insurance %in% c("military", "va")                            ~ "Military/VA",
+      barrier_insurance %in% c("none", "no coverage", "other government",
+                               "other health plan", "indian")               ~ "Other/Uninsured",
+      TRUE                                                                  ~ "Unknown/Missing"
+    ),
+    insurance_collapsed1 = case_when(
+      insurance_collapsed == "Private"         ~ "Private",
+      insurance_collapsed == "Unknown/Missing" ~ "Unknown/Missing",
+      TRUE                                     ~ "Public"
+    ),
+    race1 = case_when(
+      race == "White" ~ "White",
+      !is.na(race)    ~ "Non-White"
+    ),
+    
+    # [TIP] Sum survey items with rowSums(across(...), na.rm = TRUE)—NEVER with
+    # col1 + col2 + col3! In R, a single NA in `+` turns the whole sum into NA.
+    afford_sum_score = rowSums(
+      across(
+        c(
+          starts_with("afford_"),
+          -any_of(c(
+            "afford_prescription", "afford_skipmed", "afford_takelessmed",
+            "afford_medfromanother", "afford_delaymed", "afford_altmed",
+            "afford_specialist"
+          ))
+        ),
+        ~ as.numeric(as.character(.x))
+      ),
+      na.rm = TRUE
+    )
+  )
+
+# Verify no left_join() accidentally duplicated a single patient!
+stopifnot(nrow(cohort_full) == nrow(person_clean))
+```
+
+> **What This Chunk Does:** Left-joins all 23 cleaned feature tables onto the `person_clean` backbone, derives standardized analytic variables (age, `gaht`, time-to-diagnosis intervals, castrate testosterone flags, collapsed insurance/race categories, and `afford_sum_score`), and checks with `stopifnot()` that zero rows were duplicated during the merge.
+>
+> **Expected Output:** Silent execution if row counts match exactly (an error halts execution if any upstream table had duplicate `person_id`s). Produces `cohort_full`—one master wide table containing every AMAB participant and all clinical, lab, compliance, and survey variables prior to exclusion filtering.
+
+## 7B. STROBE/CONSORT Attrition Flow, Final Factor Formatting & Audit
+
+```{r cohort-attrition-and-factors}
+# >>> [CODE NOTEBOOK #8: STROBE / CONSORT Sequential Attrition Tracker] <<<
+# [PROJECT TIDBIT] Every clinical manuscript needs a cohort flow diagram.
+# Applying exclusion filters one step at a time and logging nrow() gives you
+# exact, reproducible exclusion counts automatically!
+step_1_age <- cohort_full %>%
+  filter(
+    # USPSTF/AUA screening eligibility window:
+    #   - Screened: first PSA between ages 40 and 69
+    #   - Unscreened: age 50-69 (or 40-69 for Black participants)
+    (!is.na(age_at_first_psa) & age_at_first_psa >= 40 & age_at_first_psa < 70) |
+      (is.na(age_at_first_psa) & age < 70 & (age >= 50 | (age >= 40 & race == "Black")))
+  )
+
+step_2_no_prev_pca <- step_1_age %>%
+  # Exclude prevalent prostate cancer diagnosed on/before first screening PSA
+  filter(is.na(prostateca_date) | is.na(first_psa_date) | (prostateca_date > first_psa_date))
+
+step_3_no_prior_surg <- step_2_no_prev_pca %>%
+  # Exclude urethral surgery on/before first PSA (instrumentation elevates PSA)
+  filter(is.na(first_psa_date) | is.na(surg_date) | (first_psa_date < surg_date))
+
+cohort_attrition <- tibble(
+  Step = c(
+    "0. Total AMAB Participants",
+    "1. Screening-Eligible Age Window (40-69)",
+    "2. Exclude Prevalent PCa Before First PSA",
+    "3. Exclude Prior Urethral Surgery (Final Cohort)"
+  ),
+  N_Remaining = c(nrow(cohort_full), nrow(step_1_age), nrow(step_2_no_prev_pca), nrow(step_3_no_prior_surg)),
+  N_Excluded  = c(0, nrow(cohort_full) - nrow(step_1_age),
+                  nrow(step_1_age) - nrow(step_2_no_prev_pca),
+                  nrow(step_2_no_prev_pca) - nrow(step_3_no_prior_surg))
+)
+kable(cohort_attrition, caption = "Cohort Inclusion & Exclusion Flow")
+
+# Finalize analytic dataset & convert categorical columns to factors in ONE place
+combined <- step_3_no_prior_surg %>%
+  mutate(
+    psa_exists = as.integer(!is.na(age_at_first_psa) & age_at_first_psa < 70),
+    decade     = if_else(!is.na(age_at_first_psa),
+                         paste0(floor(age_at_first_psa / 10) * 10, "s"),
+                         NA_character_)
+  ) %>%
+  # [NUANCE] Prefix helpers like starts_with("afford_") are huge time-savers—
+  # just remember to explicitly exclude derived numeric scores
+  # (-any_of("afford_sum_score")) so you don't turn a continuous sum into a factor!
+  mutate(across(
+    c(
+      any_of(c(
+        "gender", "race", "race1", "ethnicity", "smoking", "dead", "gaht",
+        "pca", "recurrent_pca", "psa_exists", "has_elevated_psa",
+        "is_fully_compliant", "first_issue", "highest_non_compliance",
+        "repeat_psa", "imaging", "biopsy", "ever_imaging_after_elevated",
+        "ever_biopsy_after_elevated", "test_cat", "test_cat_after",
+        "insurance_collapsed", "insurance_collapsed1", "alpha", "reductase",
+        "tadalafil", "orchi", gaht_cols
+      )),
+      starts_with("hx_"),
+      starts_with("afford_"),
+      starts_with("delay_"),
+      starts_with("barrier_"),
+      -any_of("afford_sum_score")
+    ),
+    as.factor
+  ))
+
+rm(step_1_age, step_2_no_prev_pca, step_3_no_prior_surg)
+
+# [PROJECT TIDBIT] Sensitivity / Misclassification Audit:
+# Flag any participant coded "male" with 2+ feminizing care signals (GAHT,
+# gender-affirming surgery, or endocrine care) for manual chart verification.
+cohort_full %>%
+  filter(gender == "male") %>%
+  filter(
+    (gaht == 1 & affirmingsurg == 1) |
+    (endo == 1 & affirmingsurg == 1) |
+    (gaht == 1 & endo == 1)
+  ) %>%
+  select(person_id, gender, gaht, affirmingsurg, endo)
+```
+
+> **What This Chunk Does:** Applies the 3 sequential inclusion/exclusion criteria, logs exact participant counts at each step into a STROBE/CONSORT table, creates the final `combined` dataset with properly typed `factor` columns, and runs a quick misclassification check on `"male"`-labeled participants who have multiple feminizing care indicators.
+>
+> **Expected Output:** Renders **two visible outputs** in your knitted report:
+> 1. A formatted 4-row **Cohort Inclusion & Exclusion Flow** table (`Step`, `N_Remaining`, `N_Excluded`) showing how the population narrows down to the final analytic sample.
+> 2. A small paged audit table listing any `"male"`-labeled participants meeting $\ge 2$ feminizing care flags (typically only a handful of rows, or 0 rows if already adjudicated via `MANUAL_TRANS_IDS`).
+
+---
+
+# 8. Descriptive Statistics, Table 1s & Visualizations
+
+Always inspect your data with descriptive summaries and plots **before** running multivariable regressions—they catch coding errors, extreme skewness, and sparse factor levels immediately.
+
+## 8A. Elevated PSA Proportions & Time-to-Diagnosis Tests
+
+```{r descriptive-stats}
+cat("=== ELEVATED PSA: TOTAL COHORT ===\n")
+print(table(combined$gender, combined$has_elevated_psa))
+# [TIP] prop.table(..., margin = 1) gives ROW percentages; margin = 2 gives COLUMN %.
+print(round(prop.table(table(combined$gender, combined$has_elevated_psa), margin = 1) * 100, 2))
+
+cat("\n=== ELEVATED PSA: SCREENED PATIENTS ONLY ===\n")
+screened_only <- combined %>% filter(psa_exists == "1")
+print(table(screened_only$gender, screened_only$has_elevated_psa))
+print(round(prop.table(table(screened_only$gender, screened_only$has_elevated_psa), margin = 1) * 100, 2))
+print(chisq.test(table(screened_only$gender, screened_only$has_elevated_psa)))
+
+cat("\n=== TIME FROM FIRST ELEVATED PSA TO CANCER DIAGNOSIS ===\n")
+combined %>%
+  filter(!is.na(timeto_pca_elevated)) %>%
+  group_by(gender) %>%
+  summarise(
+    n_patients  = n(),
+    mean_days   = mean(timeto_pca_elevated, na.rm = TRUE),
+    sd_days     = sd(timeto_pca_elevated, na.rm = TRUE),
+    mean_years  = mean_days / 365.25,
+    median_days = median(timeto_pca_elevated, na.rm = TRUE),
+    iqr_days    = IQR(timeto_pca_elevated, na.rm = TRUE),
+    .groups     = "drop"
+  ) %>%
+  kable(digits = 1, caption = "Time from First Elevated PSA (>=4.0 ng/mL) to PCa Diagnosis")
+
+# [NUANCE] Clinical wait times are strongly right-skewed; compare medians using
+# the non-parametric Wilcoxon rank-sum test (Mann-Whitney U) rather than a t-test.
+print(wilcox.test(timeto_pca_elevated ~ gender, data = combined))
+```
+
+> **What This Chunk Does:** Cross-tabulates elevated PSA ($\ge 4.0$ ng/mL) by gender across both the total cohort and screened-only patients, runs a Pearson's chi-squared test on the screened subset, summarizes days/years from first elevated PSA to prostate cancer diagnosis, and tests median time differences with a Wilcoxon rank-sum test.
+>
+> **Expected Output:** Prints raw $2 \times 2$ count matrices and row-percentage tables (`male` vs. `trans` by `0` vs. `1`), a chi-squared test readout (`X-squared`, `df = 1`, `p-value`), a clean 2-row summary table of mean/SD and median/IQR diagnostic delay in days, and a Wilcoxon rank-sum test result (`W`, `p-value`).
+
+## 8B. Reusable Clinical "Table 1" Suite (Tables 1–6)
+
+```{r table-ones}
+# >>> [CODE NOTEBOOK #9: Resilient Table 1 Wrapper] <<<
+# [PROJECT TIDBIT] Pass skewed continuous variables (PSA, testosterone, wait days,
+# income) into nonnormal_vars so Table 1 reports Median [IQR] + Wilcoxon/Kruskal
+# p-values instead of misleading Mean (SD) + t-tests!
+make_table1 <- function(df, vars, strata_var, nonnormal_vars = character()) {
+  # Keep only columns present in df, and avoid repeating the stratifying variable
+  vars_present <- setdiff(intersect(vars, names(df)), strata_var)
+  
+  tbl <- CreateTableOne(
+    data       = df,
+    vars       = vars_present,
+    strata     = strata_var,
+    addOverall = TRUE,
+    includeNA  = TRUE
+  )
+  print(tbl, nonnormal = nonnormal_vars, printToggle = FALSE, showAllLevels = TRUE) %>%
+    kable()
+}
+
+# Table 1: Baseline Demographics & Comorbidities by Gender
+vars_t1 <- c(
+  "age", "race", "ethnicity", "dead", "smoking", "bmi",
+  "hx_stroke", "hx_mi", "hx_t2", "hx_chol", "hx_pvd", "hx_htn", "hx_cad",
+  "time_gaht_screening"
+)
+make_table1(combined, vars_t1, strata_var = "gender",
+            nonnormal_vars = c("time_gaht_screening"))
+
+# Table 2: Medications, PSA Screening, Testosterone & Cancer Outcomes by Gender
+vars_t2 <- c(
+  "dht", "estrogen", "proges", "gnrhmodulator", "serm", "antiandrogen", "spiro",
+  "alpha", "tadalafil", "pca", "recurrent_pca", "age_at_first_psa",
+  "baseline_psa_initial", "baseline_psa_atdiagnosis", "timeto_diagnosis",
+  "psa_exists", "has_elevated_psa", "test", "test_cat", "time_gaht_screening"
+)
+make_table1(
+  combined, vars_t2, strata_var = "gender",
+  nonnormal_vars = c("baseline_psa_initial", "baseline_psa_atdiagnosis",
+                     "timeto_diagnosis", "test", "time_gaht_screening")
+)
+
+# Table 3: Full SDoH, Healthcare Barriers & AUA Follow-Up Compliance by Gender
+vars_sdoh_compliance <- c(
+  "assisted_income", "high_school_education", "median_income",
+  "no_health_insurance", "poverty", "vacant_housing", "deprivation_index",
+  "insurance_collapsed", "barrier_insurance", "barrier_cost_cat", "barrier_delaycare_cat",
+  names(combined)[str_starts(names(combined), "afford_")],
+  names(combined)[str_starts(names(combined), "delay_")],
+  "timeto_diagnosisscreening", "n_triggers", "has_elevated_psa",
+  "is_fully_compliant", "first_issue", "highest_non_compliance",
+  "pct_time_compliant", "repeat_psa", "imaging", "biopsy",
+  "ever_imaging_after_elevated", "ever_biopsy_after_elevated"
+)
+make_table1(
+  combined, vars_sdoh_compliance, strata_var = "gender",
+  nonnormal_vars = c("median_income", "timeto_diagnosisscreening",
+                     "n_triggers", "pct_time_compliant", "afford_sum_score")
+)
+
+# Table 4: Transfeminine Cohort on GAHT Stratified by Post-GAHT Castrate Status
+trans_gaht <- combined %>% filter(gender == "trans", gaht == "1")
+vars_trans_gaht <- c(
+  vars_t1, "baseline_psa_initial_after", "baseline_psa_atdiagnosis_after",
+  "test_after", "psa_exists", "pca", "median_income", "poverty",
+  "deprivation_index", "insurance_collapsed", "barrier_cost_cat", "barrier_delaycare_cat"
+)
+make_table1(
+  trans_gaht, vars_trans_gaht, strata_var = "test_cat_after",
+  nonnormal_vars = c("baseline_psa_initial_after", "baseline_psa_atdiagnosis_after",
+                     "test_after", "median_income")
+)
+
+# Table 5: Spironolactone vs. Orchiectomy Among Castrate Transfeminine Patients
+trans_castrate <- combined %>%
+  filter(gender == "trans", gaht == "1", test_cat_after == "castrate")
+make_table1(trans_castrate, vars = "spiro", strata_var = "orchi")
+
+# Table 6: Screening Age Distribution Among Screened Black Participants (40-54 vs 55+)
+# [NUANCE] Leaving unscreened patients as NA makes the denominator SCREENED
+# Black participants (evaluating early vs. standard age initiation).
+black_screening <- combined %>%
+  filter(race == "Black") %>%
+  mutate(
+    psa_exists_4055 = factor(case_when(
+      age_at_first_psa >= 40 & age_at_first_psa < 55 ~ 1L,
+      age_at_first_psa > 0                           ~ 0L
+    )),
+    psa_exists_55plus = factor(case_when(
+      age_at_first_psa >= 55 ~ 1L,
+      age_at_first_psa > 0   ~ 0L
+    ))
+  )
+make_table1(black_screening, c("psa_exists_4055", "psa_exists_55plus"), strata_var = "gender")
+```
+
+> **What This Chunk Does:** Defines a safe `make_table1()` helper around `tableone::CreateTableOne()` and generates 6 stratified clinical summary tables covering demographics, medications/labs, SDoH & AUA compliance, post-GAHT testosterone suppression, spironolactone vs. orchiectomy, and age-stratified screening among Black participants.
+>
+> **Expected Output:** Renders **6 formatted HTML/Markdown summary tables** stacked cleanly in the document. Each table shows an `Overall` column, stratum columns (e.g., `male` vs. `trans`), hypothesis-test `p`-values, and a `test` column indicating `"nonnorm"` wherever Median [IQR] and Wilcoxon/Kruskal-Wallis tests were applied.
+
+## 8C. Log-Scale Baseline PSA Ridgeline Plots
+
+```{r ridgeline-plots, fig.width=9, fig.height=5}
+# >>> [CODE NOTEBOOK #10: Log-Scale Ridgeline Plot Template] <<<
+# [NUANCE] Biomarkers like PSA span 3+ orders of magnitude (0.1 to 250 ng/mL).
+# On a linear axis, 95% of patients get crushed against zero. scale_x_log10()
+# stretches out low/normal values so hormone-driven shifts become visible!
+# Note: filter(baseline_psa_initial > 0) removes 0.0 values before log10().
+#
+# [LLM STRATEGY] GGPLOT WORKFLOW: Write the data mapping (ggplot(aes(...)) +
+# geom_*()) yourself so you stay in control of what's plotted; use an LLM to
+# polish visual styling (theme tweaks, custom log breaks, caption formatting).
+plot_psa_ridges <- function(df, group_label) {
+  df %>%
+    filter(!is.na(baseline_psa_initial), baseline_psa_initial > 0, !is.na(decade)) %>%
+    ggplot(aes(x = baseline_psa_initial, y = decade, fill = decade)) +
+    geom_vline(xintercept = 4, linetype = "dashed", color = "red", alpha = 0.6) +
+    geom_density_ridges(
+      stat = "binline", bins = 50, scale = 1.2, alpha = 0.6, draw_baseline = TRUE
+    ) +
+    scale_x_log10(
+      breaks = c(0.1, 0.5, 1, 2, 4, 10, 20, 50, 100, 250),
+      limits = c(0.1, 250)
+    ) +
+    theme_ridges(font_size = 12, grid = TRUE) +
+    theme(
+      legend.position    = "none",
+      panel.grid.major.x = element_line(color = "gray90")
+    ) +
+    labs(
+      title    = paste("Baseline PSA Distribution by Age:", group_label),
+      subtitle = "Log-10 X-axis; dashed red line marks 4.0 ng/mL clinical threshold",
+      x        = "Baseline PSA (ng/mL)",
+      y        = "Age Group (Decade)",
+      caption  = "Data source: NIH All of Us PSA Screening Cohort"
+    )
+}
+
+plot_psa_ridges(combined, "Entire Cohort")
+plot_psa_ridges(combined %>% filter(gender == "trans"), "Transfeminine Patients")
+plot_psa_ridges(combined %>% filter(gender == "male"),  "Cisgender Men")
+```
+
+> **What This Chunk Does:** Defines one reusable `ggplot2` + `ggridges` plotting function (`plot_psa_ridges`) and calls it 3 times to compare baseline PSA distributions across age decades (`40s`, `50s`, `60s`) for the overall cohort, transfeminine patients, and cisgender men.
+>
+> **Expected Output:** Displays **3 stacked ridgeline histogram figures** (9 x 5 inches each). Each plot stacks color-coded decade histograms along a log-10 X-axis (`0.1` to `250 ng/mL`) with a dashed vertical red reference line at `4.0 ng/mL`—making the leftward PSA shift in transfeminine patients (due to GAHT suppression) visually obvious compared to cisgender men.
+
+---
+
+# 9. Multivariable Logistic Regression Engine
+
+## 9A. Modular Predictor Blocks & Crash-Proof Modeling Engine
+
+```{r regression-engine}
+# [STRUCTURE] Instead of copy-pasting 80+ separate glm() calls for every
+# combination of cohort, outcome, and covariate set, we organize modeling into
+# 3 clean building blocks:
+#   1. Conceptual Predictor Blocks (Demographics, Clinical, SES, Barriers)
+#   2. A Named List of Model Specifications (model_specs)
+#   3. One Crash-Proof Modeling Function (fit_tidy_logit) + purrr::map()
+
+preds_demo <- c("age", "gender", "race1", "ethnicity", "insurance_collapsed1")
+preds_clin <- c(
+  "hx_mi", "hx_stroke", "hx_t2", "hx_cad", "hx_pvd", "hx_htn", "hx_chol",
+  "smoking", "dht", "estrogen", "proges", "serm", "spiro", "tadalafil"
+)
+preds_ses <- c(
+  "assisted_income", "high_school_education", "median_income",
+  "poverty", "vacant_housing"
+)
+preds_barriers <- c(
+  "afford_eyeglasses", "afford_dental", "afford_emergency", "afford_worried",
+  "afford_alternative", "afford_prescription", "afford_counseling",
+  "afford_skipmed", "afford_takelessmed", "afford_medfromanother",
+  "afford_delaymed", "afford_altmed", "afford_specialist", "afford_provider",
+  "delay_nervous", "delay_child", "delay_rural", "delay_elderly",
+  "delay_transportation", "delay_copay", "delay_outofpocket",
+  "delay_timeoffowork", "delay_deductible"
+)
+
+# All 7 nested/domain-specific predictor combinations in ONE auditable list
+model_specs <- list(
+  full               = c(preds_demo, preds_clin, preds_ses, preds_barriers),
+  ses_only           = preds_ses,
+  demo_barriers      = c(preds_demo, preds_barriers),
+  clin_only          = preds_clin,
+  ses_demo_barriers  = c(preds_ses, preds_demo, preds_barriers),
+  clin_demo_barriers = c(preds_clin, preds_demo, preds_barriers),
+  clin_ses           = c(preds_clin, preds_ses)
+)
+
+# >>> [CODE NOTEBOOK #11: Crash-Proof Multivariable Logistic Regression Engine] <<<
+#' Fit a logistic regression safely on any subgroup and return tidy Odds Ratios
+fit_tidy_logit <- function(data, outcome, predictors) {
+  valid_preds <- intersect(predictors, names(data))
+  
+  # [NUANCE] SUBGROUP REGRESSION CRASH FIX:
+  # Filtering to a smaller subgroup (e.g., transfeminine patients) often leaves
+  # some factor predictors with only 1 observed level (e.g., nobody took a SERM).
+  # Base glm() crashes with: "contrasts can be applied only to factors with 2+ levels".
+  # [LLM STRATEGY] When you hit a cryptic error like this, ask an LLM what causes
+  # it—you'll learn the reusable fix (droplevels() + n_distinct() >= 2) instead of
+  # manually deleting variables out of 20 different formulas!
+  df_mod <- data %>%
+    select(all_of(c(outcome, valid_preds))) %>%
+    droplevels()
+  
+  # Guard: skip cleanly if the outcome itself has no variation in this subgroup
+  if (n_distinct(df_mod[[outcome]], na.rm = TRUE) < 2) {
+    message("Skipping ", outcome, ": outcome has fewer than 2 observed levels.")
+    return(tibble())
+  }
+  
+  # Automatically keep only predictors that actually vary (>= 2 non-NA values)
+  informative_preds <- valid_preds[
+    map_lgl(valid_preds, ~ n_distinct(df_mod[[.x]], na.rm = TRUE) >= 2)
+  ]
+  if (length(informative_preds) == 0) return(tibble())
+  
+  # [TIP] reformulate() builds an R formula from a character vector cleanly—much
+  # safer than gluing text strings with as.formula(paste(...)).
+  formula_obj <- reformulate(termlabels = informative_preds, response = outcome)
+  fit <- glm(formula_obj, family = binomial(link = "logit"), data = df_mod)
+  
+  # [NUANCE] Why compute Wald 95% CIs (estimate +/- 1.96 * std.error) here?
+  #   1. Calling confint(fit) uses profile likelihood, which can take minutes per
+  #      model on N > 100,000 datasets.
+  #   2. Computing Wald CIs inside broom::tidy() is instantaneous and never
+  #      breaks even if a collinear variable is dropped as NA.
+  broom::tidy(fit) %>%
+    mutate(
+      OR      = exp(estimate),
+      CI_low  = exp(estimate - 1.96 * std.error),
+      CI_high = exp(estimate + 1.96 * std.error)
+    ) %>%
+    select(term, OR, CI_low, CI_high, p.value)
+}
+
+#' Run a whole suite of outcomes across a given predictor vector
+run_outcome_suite <- function(data, outcomes, predictors) {
+  # [TIP] set_names(outcomes) %>% map(...) loops over every outcome and stores
+  # each result inside a named list so you can call results$psa_exists cleanly.
+  set_names(outcomes) %>%
+    map(~ fit_tidy_logit(data = data, outcome = .x, predictors = predictors))
+}
+```
+
+> **What This Chunk Does:** Groups covariates into 4 conceptual domains (`preds_demo`, `preds_clin`, `preds_ses`, `preds_barriers`), bundles all 7 nested regression combinations into `model_specs`, and defines two engine functions (`fit_tidy_logit` and `run_outcome_suite`) that automatically drop constant/empty factor levels before fitting logistic regressions and return exponentiated Odds Ratios with 95% Wald confidence intervals.
+>
+> **Expected Output:** Silent execution. Registers 4 predictor vectors, the `model_specs` list, and 2 modeling functions in your Environment pane—ready to run dozens of regressions in just a few lines below.
+
+## 9B. Execute Overall, Stratified & Sensitivity Models
+
+```{r run-models}
+# Build distinct cohort objects (NEVER overwrite cohort_trans with a narrower filter!)
+cohort_all   <- combined
+cohort_trans <- combined %>% filter(gender == "trans") %>% droplevels()
+cohort_male  <- combined %>% filter(gender == "male")  %>% droplevels()
+
+# Outcomes to model
+outcomes_all <- c("psa_exists", "is_fully_compliant", "imaging", "biopsy", "repeat_psa")
+
+# 1. FULL MULTIVARIABLE MODELS (Entire Cohort, All 5 Outcomes)
+results_overall_full <- run_outcome_suite(
+  data       = cohort_all,
+  outcomes   = outcomes_all,
+  predictors = model_specs$full
+)
+
+# Inspect significant predictors of PSA Screening Uptake (Overall Cohort)
+results_overall_full$psa_exists %>%
+  filter(term != "(Intercept)", p.value < 0.05) %>%
+  mutate(
+    across(c(OR, CI_low, CI_high), ~ round(.x, 3)),
+    p.value = signif(p.value, 3)
+  ) %>%
+  kable(caption = "Significant Predictors of PSA Screening Uptake (Overall Full Model)")
+
+# 2. STRATIFIED SUBGROUP MODELS (Automatically remove 'gender' with setdiff())
+# [TIP] setdiff(A, B) cleanly subtracts specific items from a vector.
+sub_full_preds <- setdiff(model_specs$full, "gender")
+
+results_trans_full <- run_outcome_suite(cohort_trans, outcomes_all, sub_full_preds)
+results_male_full  <- run_outcome_suite(cohort_male,  outcomes_all, sub_full_preds)
+
+# 3. RUN ALL 7 NESTED MODEL SPECIFICATIONS FOR ANY OUTCOME IN 3 LINES!
+# Replaces dozens of copy-pasted glm() chunks with one clean purrr::map() call:
+screening_sensitivity_models <- map(
+  model_specs,
+  ~ fit_tidy_logit(cohort_all, outcome = "psa_exists", predictors = .x)
+)
+
+# Example: View Neighborhood SES-only model for PSA screening
+screening_sensitivity_models$ses_only %>%
+  mutate(
+    across(c(OR, CI_low, CI_high), ~ round(.x, 3)),
+    p.value = signif(p.value, 3)
+  ) %>%
+  kable(caption = "Neighborhood SES-Only Model: PSA Screening Uptake")
+
+# Example: Run all 7 specs for Transfeminine patients (dropping 'gender' from each)
+trans_specs <- map(model_specs, ~ setdiff(.x, "gender"))
+trans_sensitivity_models <- map(
+  trans_specs,
+  ~ fit_tidy_logit(cohort_trans, outcome = "psa_exists", predictors = .x)
+)
+```
+
+> **What This Chunk Does:** Splits `combined` into 3 clean cohort objects (`cohort_all`, `cohort_trans`, `cohort_male`), runs the full multivariable model across all 5 outcomes for each group, and runs all 7 domain-specific sensitivity models (`model_specs`) in a few lines of `purrr::map()`.
+>
+> **Expected Output:**
+> * **In the knitted document:** Prints **2 publication-style regression tables** (`term`, `OR`, `CI_low`, `CI_high`, `p.value`)—one listing statistically significant ($p < 0.05$) predictors of PSA screening uptake in the full model, and one showing the Neighborhood SES-only sensitivity model.
+> * **In your R Environment:** Creates named lists (`results_overall_full`, `results_trans_full`, `results_male_full`, `screening_sensitivity_models`, `trans_sensitivity_models`). Students can inspect any stored model interactively with `$`, e.g., `results_trans_full$biopsy` or `screening_sensitivity_models$clin_only`.
